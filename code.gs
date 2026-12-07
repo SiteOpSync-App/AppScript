@@ -10,6 +10,7 @@
 //  Applications: A App ID | B Site ID | C No | D Created | E By | F Status | G Responded | H Notes
 //  ProjectInvoices: A Invoice No | B Site ID | C App ID | D Date | E By | F Net | G Retention % | H Retention | I VAT % | J VAT | K CIS % | L CIS | M Total due | N Reverse charge | O Notes | P Status | Q Lines (JSON)
 //  ApplicationLines: A Line ID | B App ID | C Install ID | D Stage ID | E Installation | F Product | G Stage | H Percent | I Amount | J Carried | K Agreed (blank/Yes/No) | L Invoice ID
+//  DailyDiary: A Entry ID | B Date | C Site ID | D Site Name | E Name | F Status ("Draft" / "Submitted") | G Notes | H Before Photo IDs (JSON) | I After Photo IDs (JSON) | J Updated
 //
 // One row per successful check-in. The next successful check-out (same person, same site, same date)
 // is written onto that same row (columns J-L). Failed attempts always get their own row.
@@ -19,7 +20,8 @@ var MAX_RADIUS_METRES = 125;      // DEFAULT radius, used when a site has no Rad
 var AUTO_LOGOUT_TIME = "23:00";   // 24h HH:mm, script time zone
 var ADMIN_CONTACT = "Emma";          // named in the "site inactive" message shown to people scanning
 var PHOTO_FOLDER = "Site QA Photos";  // Drive folder for QA photos (give each client copy its own name if they share one Google account)
-var SCRIPT_VERSION = "1.23.0";    // CURRENT RELEASE. Keep in step with APP_VERSION in app.js and admin.js (see README.md)
+var DIARY_PHOTO_FOLDER = "Site Diary Photos";
+var SCRIPT_VERSION = "1.26.0";    // CURRENT RELEASE. Keep in step with APP_VERSION in app.js and admin.js (see README.md)
 var foundRow_ = 0;                // Users sheet row of the person who just logged in
 var foundRole_ = "Contractor";    // set by findUser_ (Users column D)
 
@@ -88,6 +90,12 @@ function handleRequest_(e) {
     return type === "hours" ? handleHours_(ss, data, contractorName) : handleInvoice_(ss, data, contractorName);
   }
 
+  // Daily diary: open to non-admin roles
+  if (type === "diaryToday") return handleDiaryToday_(ss, contractorName);
+  if (type === "diaryPhotos") return handleDiaryPhotos_(ss, data, contractorName);
+  if (type === "diarySave") return handleDiarySave_(ss, data, contractorName);
+  if (type === "diaryDiscard") return handleDiaryDiscard_(ss, data, contractorName);
+
   // Installation progress (payment stages): open to every non-admin role. No prices are ever sent to the phone.
   if (type === "progressList") return json_(progressList_(ss, String(data.siteId || "").trim()));
   if (type === "stageSet") return handleStageSet_(ss, data, contractorName);
@@ -144,6 +152,8 @@ function processScan_(ss, data, contractorName, action, when, qid) {
   var mapsFormula = "N/A";
   var scannedSiteId = String(data.siteId || "").trim();
   var siteName = "N/A";
+  var isNoQr = !!data.noQr;
+  var noQrNote = isNoQr ? "[Manual site selection - No QR]" : "";
 
   // 2. Verify Site ID, site active, and distance from site
   var siteData = ss.getSheetByName("Sites").getDataRange().getValues();
@@ -205,9 +215,12 @@ function processScan_(ss, data, contractorName, action, when, qid) {
         }
         // Same line as the check-in: J Check-Out Time, K Check-Out Dist, L Check-Out Map
         sheet.getRange(openRow, 10, 1, 3).setValues([[now, distanceText, mapsFormula]]);
-        if (when) {
+        var outNotes = [];
+        if (when) outNotes.push("Checked out offline, sent later.");
+        if (isNoQr) outNotes.push("[Check-Out: Manual site selection - No QR]");
+        if (outNotes.length) {
           var cm = sheet.getRange(openRow, 13);
-          cm.setValue((String(cm.getValue()) + " Checked out offline, sent later.").trim());
+          cm.setValue((String(cm.getValue()) + " " + outNotes.join(" ")).trim());
         }
         mark();
         return json_({ status: "SUCCESS", reason: "", name: contractorName });
@@ -230,19 +243,22 @@ function processScan_(ss, data, contractorName, action, when, qid) {
   }
   // Successful hours AND failed scans (out of range, GPS off, unknown or inactive site) go in the AuditLog.
   // Wrong PIN entries are not stored.
-  appendLog_(ss, contractorName, action, scannedSiteId, siteName, status, failureReason, distanceText, mapsFormula, when);
+  appendLog_(ss, contractorName, action, scannedSiteId, siteName, status, failureReason, distanceText, mapsFormula, when, noQrNote);
   mark();
 
   return json_({ status: status, reason: failureReason, name: contractorName, logged: true });
 }
 
-// Check-out with no check-in. Location has already been verified by the QR scan.
-// Row is flagged MANUAL so it stands out from QR-based check-ins. The person's comment
+// Check-out with no check-in. Location has already been verified by the scan or manual site selection.
+// Row is flagged MANUAL so it stands out from standard check-ins. The person's comment
 // (which should include their check-in time and the reason) goes in the Comment column.
 function logManualCheckout_(sheet, data, name, siteId, siteName, distanceText, mapsFormula, tz) {
   var comment = String(data.comment || "").trim().slice(0, 300);
   if (!comment) {
     return json_({ status: "FAILED", reason: "Please explain why you didn't check in" });
+  }
+  if (data.noQr) {
+    comment = (comment + " [Manual site selection - No QR]").trim().slice(0, 300);
   }
 
   var now = new Date();
@@ -352,10 +368,11 @@ function findUser_(ss, pin) {
   return null;
 }
 
-function appendLog_(ss, name, action, siteId, siteName, status, reason, distance, mapsFormula, when) {
+function appendLog_(ss, name, action, siteId, siteName, status, reason, distance, mapsFormula, when, userComment) {
   // The PIN is deliberately not logged
   ss.getSheetByName("AuditLog").appendRow([
-    when || new Date(), name, action, safe_(siteId), safe_(siteName), status, reason, distance, mapsFormula
+    when || new Date(), name, action, safe_(siteId), safe_(siteName), status, reason, distance, mapsFormula,
+    "", "", "", safe_(userComment || "")
   ]);
 }
 
@@ -381,6 +398,221 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
           Math.sin(dLon / 2) * Math.sin(dLon / 2);
   var c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return R * c;
+}
+
+// ===================== DAILY DIARY =====================
+function diarySheet_(ss) {
+  var sh = ss.getSheetByName("DailyDiary");
+  if (!sh) {
+    sh = ss.insertSheet("DailyDiary");
+    sh.appendRow(["Entry ID", "Date", "Site ID", "Site Name", "Name", "Status", "Notes", "Before Photo IDs", "After Photo IDs", "Updated"]);
+    sh.setFrozenRows(1);
+    sh.getRange(2, 2, sh.getMaxRows() - 1, 1).setNumberFormat("@");
+  }
+  return sh;
+}
+
+function diaryFolder_() {
+  var it = DriveApp.getFoldersByName(DIARY_PHOTO_FOLDER);
+  return it.hasNext() ? it.next() : DriveApp.createFolder(DIARY_PHOTO_FOLDER);
+}
+
+function parseIdList_(raw) {
+  try {
+    var arr = JSON.parse(String(raw || "[]"));
+    return Array.isArray(arr) ? arr.map(String).filter(Boolean) : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+function handleDiaryToday_(ss, name) {
+  var tz = Session.getScriptTimeZone();
+  var today = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
+  var sh = diarySheet_(ss);
+  var entries = [];
+  if (sh.getLastRow() >= 2) {
+    var last = sh.getLastRow(), start = Math.max(2, last - 999);
+    sh.getRange(start, 1, last - start + 1, 10).getValues().forEach(function (r) {
+      if (!String(r[0]).trim() || String(r[4]).trim() !== name) return;
+      var day = r[1] instanceof Date ? Utilities.formatDate(r[1], tz, "yyyy-MM-dd") : String(r[1] || "").slice(0, 10);
+      var status = String(r[5] || "Draft").trim();
+      if (day !== today && status === "Submitted") return;
+      entries.push({
+        id: String(r[0]).trim(),
+        date: day,
+        siteId: String(r[2] || "").trim(),
+        siteName: String(r[3] || r[2] || "").trim(),
+        status: status,
+        notes: String(r[6] || ""),
+        before: parseIdList_(r[7]),
+        after: parseIdList_(r[8])
+      });
+    });
+  }
+
+  var checkins = [], seenSite = {};
+  var ash = ss.getSheetByName("AuditLog");
+  if (ash && ash.getLastRow() >= 2) {
+    var alast = ash.getLastRow(), astart = Math.max(2, alast - 499);
+    ash.getRange(astart, 1, alast - astart + 1, 6).getValues().forEach(function (r) {
+      if (!(r[0] instanceof Date) || String(r[1]).trim() !== name || r[2] !== "Check-In" || r[5] !== "SUCCESS") return;
+      if (Utilities.formatDate(r[0], tz, "yyyy-MM-dd") !== today) return;
+      var sid = String(r[3] || "").trim();
+      if (!sid || seenSite[sid]) return;
+      seenSite[sid] = true;
+      checkins.push({ siteId: sid, siteName: String(r[4] || sid).trim() });
+    });
+  }
+
+  return json_({ status: "SUCCESS", today: today, entries: entries, checkins: checkins });
+}
+
+function handleDiaryPhotos_(ss, data, name) {
+  var entryId = String(data.entryId || "").trim();
+  if (!entryId) return json_({ status: "FAILED", reason: "Entry not found" });
+  var sh = diarySheet_(ss);
+  var rows = sh.getDataRange().getValues();
+  for (var i = 1; i < rows.length; i++) {
+    if (String(rows[i][0]).trim() === entryId && String(rows[i][4]).trim() === name) {
+      var bIds = parseIdList_(rows[i][7]).slice(0, 6);
+      var aIds = parseIdList_(rows[i][8]).slice(0, 6);
+      return json_({
+        status: "SUCCESS",
+        before: bIds.map(qaReadPhoto_),
+        after: aIds.map(qaReadPhoto_)
+      });
+    }
+  }
+  return json_({ status: "FAILED", reason: "Diary entry not found" });
+}
+
+function handleDiarySave_(ss, data, name) {
+  var siteId = String(data.siteId || "").trim();
+  var site = activeSites_(ss).filter(function (s) { return s.id === siteId; })[0];
+  if (!site) return json_({ status: "FAILED", reason: "Please choose a valid, active project" });
+
+  var notes = String(data.notes || "").trim().slice(0, 2000);
+  var submit = data.submit === true;
+  var keepBefore = Array.isArray(data.keepBefore) ? data.keepBefore.map(String).slice(0, 6) : [];
+  var keepAfter = Array.isArray(data.keepAfter) ? data.keepAfter.map(String).slice(0, 6) : [];
+  var addBefore = Array.isArray(data.addBefore) ? data.addBefore.slice(0, 6) : [];
+  var addAfter = Array.isArray(data.addAfter) ? data.addAfter.slice(0, 6) : [];
+
+  var newPhotos = addBefore.concat(addAfter);
+  for (var p = 0; p < newPhotos.length; p++) {
+    var ph = newPhotos[p];
+    if (typeof ph !== "string" || ph.indexOf("data:image/jpeg;base64,") !== 0 || ph.length > 3000000) {
+      return json_({ status: "FAILED", reason: "One of the photos could not be read" });
+    }
+  }
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var tz = Session.getScriptTimeZone();
+    var today = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
+    var sh = diarySheet_(ss);
+    var rows = sh.getDataRange().getValues();
+    var foundRow = 0, existingBefore = [], existingAfter = [], entryDate = today;
+    var entryId = String(data.entryId || "").trim();
+
+    for (var i = 1; i < rows.length; i++) {
+      if (entryId && String(rows[i][0]).trim() === entryId) {
+        if (String(rows[i][4]).trim() !== name) return json_({ status: "FAILED", reason: "That diary entry belongs to another user" });
+        if (String(rows[i][5]).trim() === "Submitted") return json_({ status: "FAILED", reason: "This diary entry has already been submitted" });
+        foundRow = i + 1;
+        entryDate = rows[i][1] instanceof Date ? Utilities.formatDate(rows[i][1], tz, "yyyy-MM-dd") : String(rows[i][1] || today).slice(0, 10);
+        existingBefore = parseIdList_(rows[i][7]);
+        existingAfter = parseIdList_(rows[i][8]);
+        break;
+      }
+    }
+
+    var finalBefore = existingBefore.filter(function (id) { return keepBefore.indexOf(id) >= 0; });
+    var finalAfter = existingAfter.filter(function (id) { return keepAfter.indexOf(id) >= 0; });
+
+    // Trash removed photos from this entry
+    existingBefore.concat(existingAfter).forEach(function (id) {
+      if (finalBefore.indexOf(id) < 0 && finalAfter.indexOf(id) < 0) {
+        try { DriveApp.getFileById(id).setTrashed(true); } catch (err) {}
+      }
+    });
+
+    var stamp = Utilities.formatDate(new Date(), tz, "yyyyMMdd-HHmm");
+    if (addBefore.length || addAfter.length) {
+      var folder = diaryFolder_();
+      addBefore.forEach(function (photo, idx) {
+        if (finalBefore.length < 6) {
+          finalBefore.push(qaSaveJpeg_(folder, photo, stamp, siteId, "before_" + (idx + 1)).getId());
+        }
+      });
+      addAfter.forEach(function (photo, idx) {
+        if (finalAfter.length < 6) {
+          finalAfter.push(qaSaveJpeg_(folder, photo, stamp, siteId, "after_" + (idx + 1)).getId());
+        }
+      });
+    }
+
+    if (submit) {
+      if (!notes) return json_({ status: "FAILED", reason: "Please write what was done today." });
+      if (!finalBefore.length || !finalAfter.length) {
+        return json_({ status: "FAILED", reason: "Please add at least one before photo and one after photo, or save a draft." });
+      }
+    } else if (!notes && !finalBefore.length && !finalAfter.length) {
+      return json_({ status: "FAILED", reason: "Add some notes or a photo first." });
+    }
+
+    if (!entryId) entryId = "dy-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    var status = submit ? "Submitted" : "Draft";
+    var rowIdx = foundRow || (sh.getLastRow() + 1);
+    sh.getRange(rowIdx, 2).setNumberFormat("@");
+    sh.getRange(rowIdx, 1, 1, 10).setValues([[
+      entryId, entryDate, safe_(siteId), safe_(site.name), safe_(name), status, safe_(notes),
+      JSON.stringify(finalBefore), JSON.stringify(finalAfter), new Date()
+    ]]);
+
+    return json_({
+      status: "SUCCESS",
+      entry: {
+        id: entryId,
+        date: entryDate,
+        siteId: siteId,
+        siteName: site.name,
+        status: status,
+        notes: notes,
+        before: finalBefore,
+        after: finalAfter
+      }
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function handleDiaryDiscard_(ss, data, name) {
+  var entryId = String(data.entryId || "").trim();
+  if (!entryId) return json_({ status: "FAILED", reason: "Draft not found" });
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var sh = diarySheet_(ss);
+    var rows = sh.getDataRange().getValues();
+    for (var i = 1; i < rows.length; i++) {
+      if (String(rows[i][0]).trim() === entryId) {
+        if (String(rows[i][4]).trim() !== name) return json_({ status: "FAILED", reason: "That draft belongs to another user" });
+        if (String(rows[i][5]).trim() === "Submitted") return json_({ status: "FAILED", reason: "Submitted entries cannot be deleted" });
+        var ids = parseIdList_(rows[i][7]).concat(parseIdList_(rows[i][8]));
+        ids.forEach(function (id) { try { DriveApp.getFileById(id).setTrashed(true); } catch (err) {} });
+        sh.deleteRow(i + 1);
+        return json_({ status: "SUCCESS" });
+      }
+    }
+    return json_({ status: "FAILED", reason: "Draft not found" });
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // ===================== ADMIN API =====================
@@ -1611,15 +1843,16 @@ function allProjInvoices_(ss) {
 
 // ===================== FEATURE SWITCHES (set per client from the superadmin) =====================
 // Which sections a client has: attendance, qa, progress (installations, stages & rates, Progress page), applications (applications + project invoices),
-// hours (contractor hours & invoices), qr (QR generator). "applications" only works when "progress" is on.
+// hours (contractor hours & invoices), qr (QR generator), diary (daily diary). "applications" only works when "progress" is on.
 // Source: the superadmin registry when the Script Properties REGISTRY_URL, CLIENT_ID and CLIENT_KEY are set (cached 5 minutes, with the last
 // known answer used if the registry can't be reached), otherwise the "Settings" tab in this sheet (Feature | On/Off). Nothing configured = everything on.
 // The app hides switched-off sections AND this script refuses their requests.
 
-var FEATURE_KEYS = ["attendance", "qa", "progress", "applications", "hours", "qr"];
+var FEATURE_KEYS = ["attendance", "qa", "progress", "applications", "hours", "qr", "diary"];
 
 var FEATURE_BY_TYPE = { log: "attendance", hours: "hours", invoice: "hours", myInvoices: "hours", myDetails: "hours", saveDetails: "hours",
-                        qa: "qa", qaQuestions: "qa", qaInstalls: "qa", progressList: "progress", stageSet: "progress" };
+                        qa: "qa", qaQuestions: "qa", qaInstalls: "qa", progressList: "progress", stageSet: "progress",
+                        diaryToday: "diary", diaryPhotos: "diary", diarySave: "diary", diaryDiscard: "diary" };
 
 var FEATURE_BY_OP = { logs: "attendance", attention: "attendance", addShift: "attendance", editLog: "attendance", deleteLog: "attendance",
                       invList: "hours", delInvoice: "hours",
