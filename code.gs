@@ -1,5 +1,5 @@
 // Tabs used (row 1 = headers):
-//  Users:    A Name | B PIN | C Status ("Active") | D Role | E-L invoice details | M Invoicing | N Invoice History
+//  Users:    A Name | B LegacyPIN | C Status ("Active") | D Role | E-L invoice details | M Invoicing | N Invoice History | O Email | P PasswordHash (salt:hex)
 //  Sites:    A SiteID | B SiteName | C Latitude | D Longitude | E RadiusMetres (blank = default) | F Status ("Active" or "Inactive") | G Main Contractor | H Project Number | I Address / Postcode | J Installer | K Payment Setup (JSON: stages, rates per m2)
 //  AuditLog: A Timestamp | B Name | C Action | D Site ID | E Site Name | F Status | G Reason | H Dist | I Google Maps Link
 //            | J Check-Out Time | K Check-Out Dist | L Check-Out Map | M User Comments | N Admin Comments
@@ -11,25 +11,23 @@
 //  ProjectInvoices: A Invoice No | B Site ID | C App ID | D Date | E By | F Net | G Retention % | H Retention | I VAT % | J VAT | K CIS % | L CIS | M Total due | N Reverse charge | O Notes | P Status | Q Lines (JSON)
 //  ApplicationLines: A Line ID | B App ID | C Install ID | D Stage ID | E Installation | F Product | G Stage | H Percent | I Amount | J Carried | K Agreed (blank/Yes/No) | L Invoice ID
 //  DailyDiary: A Entry ID | B Date | C Site ID | D Site Name | E Name | F Status ("Draft" / "Submitted") | G Notes | H Before Photo IDs (JSON) | I After Photo IDs (JSON) | J Updated
-//
-// One row per successful check-in. The next successful check-out (same person, same site, same date)
-// is written onto that same row (columns J-L). Failed attempts always get their own row.
-// Anyone still checked in after 23:00 is closed automatically (see autoCloseOpenSessions).
 
 var MAX_RADIUS_METRES = 125;      // DEFAULT radius, used when a site has no RadiusMetres set (Sites column E)
 var AUTO_LOGOUT_TIME = "23:00";   // 24h HH:mm, script time zone
 var ADMIN_CONTACT = "Emma";          // named in the "site inactive" message shown to people scanning
-var PHOTO_FOLDER = "Site QA Photos";  // Drive folder for QA photos (give each client copy its own name if they share one Google account)
+var PHOTO_FOLDER = "Site QA Photos";  // Drive folder for QA photos
 var DIARY_PHOTO_FOLDER = "Site Diary Photos";
-var SCRIPT_VERSION = "1.26.0";    // CURRENT RELEASE. Keep in step with APP_VERSION in app.js and admin.js (see README.md)
-var foundRow_ = 0;                // Users sheet row of the person who just logged in
-var foundRole_ = "Contractor";    // set by findUser_ (Users column D)
+var SCRIPT_VERSION = "1.26.0";    // CURRENT RELEASE. Keep in step with APP_VERSION in app.js and admin.js
+var SESSION_TTL_SEC = 43200;      // 12 hours
+
+var foundRow_ = 0;                // Users sheet row of the authenticated user
+var foundRole_ = "Contractor";    // set by authSession_ (Users column D)
+var foundEmail_ = "";             // set by authSession_ (Users column O)
 
 function doPost(e) {
   try {
     return handleRequest_(e);
   } catch (err) {
-    // Return JSON instead of a Google error page so the app can show a message
     return json_({ status: "FAILED", reason: "Server error: " + err.message });
   }
 }
@@ -42,43 +40,99 @@ function handleRequest_(e) {
     return json_({ status: "FAILED", reason: "Bad request" });
   }
 
-  if (data.type === "admin") return adminOp_(data);
-
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var type = data.type || "log";
-  var pinEntered = String(data.pin || "").trim();
-  var action = data.action === "Check-Out" ? "Check-Out" : "Check-In";
 
-  // 1. Verify PIN in 'Users' tab
-  var contractorName = findUser_(ss, pinEntered);
-
-  if (!contractorName) {
-    return json_({ status: "FAILED", reason: "Invalid or Inactive PIN" });
+  // Immediate session termination on explicit Log out
+  if (type === "logout") {
+    var tok = String(data.token || "").trim();
+    if (tok) CacheService.getScriptCache().remove("sess:" + tok);
+    return json_({ status: "SUCCESS" });
   }
 
-  var feat = features_(ss);   // which sections this client has switched on (see FEATURE SWITCHES at the end)
-
-  // PIN-only check (used by the keypad screen)
-  if (type === "verify") {
-    if (foundRole_ === "Admin") {
-      if (pinEntered.length < 6) {
-        return json_({ status: "FAILED", reason: "Admin PINs must be at least 6 digits. Update it in the Users tab." });
-      }
-      var token = Utilities.getUuid() + Utilities.getUuid().replace(/-/g, "");
-      CacheService.getScriptCache().put("admin:" + token, contractorName, 3600);
-      return json_({ status: "SUCCESS", name: contractorName, role: "Admin", token: token });
+  // Email + Password sign-in -> issues a 12-hour server session token
+  if (type === "login") {
+    var email = String(data.email || "").trim().toLowerCase();
+    var password = String(data.password || "");
+    if (!email || !password) {
+      return json_({ status: "FAILED", reason: "Please enter your email and password" });
     }
+    var user = verifyCredentials_(ss, email, password);
+    if (!user) {
+      return json_({ status: "FAILED", reason: "Invalid email, password, or inactive account" });
+    }
+    if (user.role === "Admin" && password.length < 8) {
+      return json_({ status: "FAILED", reason: "Admin passwords must be at least 8 characters" });
+    }
+
+    var token = Utilities.getUuid() + Utilities.getUuid().replace(/-/g, "");
+    var nowMs = Date.now();
+    var expMs = nowMs + SESSION_TTL_SEC * 1000;
+    var cache = CacheService.getScriptCache();
+    cache.put("sess:" + token, JSON.stringify({
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      exp: expMs
+    }), SESSION_TTL_SEC);
+
+    if (user.role === "Admin") {
+      return json_({
+        status: "SUCCESS",
+        name: user.name,
+        email: user.email,
+        role: "Admin",
+        token: token,
+        expiresAt: expMs
+      });
+    }
+
     var tz = Session.getScriptTimeZone();
     var today = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
     var auditSheet = ss.getSheetByName("AuditLog");
-    var openRow = findOpenSession_(auditSheet, contractorName, "", today, tz);
+    var openRow = auditSheet ? findOpenSession_(auditSheet, user.name, "", today, tz) : 0;
     var checkedIn = openRow > 0;
     var checkedInSiteId = checkedIn ? String(auditSheet.getRange(openRow, 4).getValue()).trim() : "";
-    return json_({ status: "SUCCESS", name: contractorName, role: foundRole_, checkedIn: checkedIn, checkedInSiteId: checkedInSiteId, sites: activeSites_(ss), canInvoice: userSettings_(ss, contractorName).invoicing, features: feat });
+    var feat = features_(ss);
+
+    return json_({
+      status: "SUCCESS",
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      token: token,
+      expiresAt: expMs,
+      checkedIn: checkedIn,
+      checkedInSiteId: checkedInSiteId,
+      sites: activeSites_(ss),
+      canInvoice: userSettings_(ss, user.name).invoicing,
+      features: feat
+    });
   }
 
+  // All subsequent requests require a valid, non-expired 12-hour session token
+  var session = validateSession_(ss, String(data.token || "").trim());
+  if (!session) {
+    return json_({ status: "FAILED", reason: "Session expired, please log in again", expired: true });
+  }
+
+  var contractorName = session.name;
+  foundRole_ = session.role;
+  foundEmail_ = session.email;
+  foundRow_ = session.row;
+
+  if (data.type === "admin") {
+    if (foundRole_ !== "Admin") {
+      return json_({ status: "FAILED", reason: "Admin access required" });
+    }
+    return adminOp_(ss, data, contractorName);
+  }
+
+  var feat = features_(ss);
   var needFeature = FEATURE_BY_TYPE[type];
-  if (needFeature && !feat[needFeature]) return json_({ status: "FAILED", reason: "That feature isn't switched on for your account" });
+  if (needFeature && !feat[needFeature]) {
+    return json_({ status: "FAILED", reason: "That feature isn't switched on for your account" });
+  }
 
   if (type === "hours" || type === "invoice" || type === "myInvoices" || type === "myDetails" || type === "saveDetails") {
     if (foundRole_ !== "Contractor" && foundRole_ !== "Contractor/QA") {
@@ -90,17 +144,14 @@ function handleRequest_(e) {
     return type === "hours" ? handleHours_(ss, data, contractorName) : handleInvoice_(ss, data, contractorName);
   }
 
-  // Daily diary: open to non-admin roles
   if (type === "diaryToday") return handleDiaryToday_(ss, contractorName);
   if (type === "diaryPhotos") return handleDiaryPhotos_(ss, data, contractorName);
   if (type === "diarySave") return handleDiarySave_(ss, data, contractorName);
   if (type === "diaryDiscard") return handleDiaryDiscard_(ss, data, contractorName);
 
-  // Installation progress (payment stages): open to every non-admin role. No prices are ever sent to the phone.
   if (type === "progressList") return json_(progressList_(ss, String(data.siteId || "").trim()));
   if (type === "stageSet") return handleStageSet_(ss, data, contractorName);
 
-  // Role limits are enforced here as well as in the app
   var isQa = type === "qa" || type === "qaQuestions" || type === "qaInstalls";
   if (isQa && foundRole_ === "Contractor") {
     return json_({ status: "FAILED", reason: "Your account doesn't have QA access" });
@@ -109,7 +160,7 @@ function handleRequest_(e) {
     return json_({ status: "FAILED", reason: "Your account doesn't have site attendance access" });
   }
   if (type === "qaQuestions") {
-    if (data.viaProgress) {   // the Progress page only opens the questions once every stage is ticked
+    if (data.viaProgress) {
       var gateMsg = progressGate_(ss, String(data.installId || "").trim());
       if (gateMsg) return json_({ status: "FAILED", reason: gateMsg });
     }
@@ -118,10 +169,10 @@ function handleRequest_(e) {
   if (type === "qaInstalls") return json_({ status: "SUCCESS", installs: activeInstalls_(ss, String(data.siteId || "").trim()) });
   if (type === "qa") return handleQa_(ss, data, contractorName);
 
-  // Scans saved on the phone while it had no signal, sent later
+  var action = data.action === "Check-Out" ? "Check-Out" : "Check-In";
   var qid = data.queueId ? "q:" + String(data.queueId).slice(0, 60) : "";
   if (qid && CacheService.getScriptCache().get(qid)) {
-    return json_({ status: "SUCCESS", reason: "", name: contractorName, duplicate: true });   // already recorded, the reply was lost
+    return json_({ status: "SUCCESS", reason: "", name: contractorName, duplicate: true });
   }
   var when = null;
   if (data.queued) {
@@ -132,7 +183,6 @@ function handleRequest_(e) {
     when = new Date(ct);
   }
 
-  // Lock so two scans can't pair up with the same row at the same time
   var lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
@@ -142,9 +192,112 @@ function handleRequest_(e) {
   }
 }
 
+// ===================== AUTH & 12-HOUR SESSIONS =====================
+function hashWithSalt_(salt, password) {
+  var raw = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    String(salt) + ":" + String(password),
+    Utilities.Charset.UTF_8
+  );
+  return raw.map(function (b) {
+    var v = b < 0 ? b + 256 : b;
+    return ("0" + v.toString(16)).slice(-2);
+  }).join("");
+}
+
+function constantTimeEq_(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// Run once from the Apps Script editor to set or reset a user's password in Users col P
+function setUserPassword(email, plainPassword) {
+  var target = String(email || "").trim().toLowerCase();
+  if (!target || !plainPassword || String(plainPassword).length < 6) {
+    throw new Error("Provide a valid email and password (at least 6 characters).");
+  }
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName("Users");
+  if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15).setValue("Email");
+  if (sh.getRange(1, 16).getValue() === "") sh.getRange(1, 16).setValue("Password Hash");
+  var rows = sh.getDataRange().getValues();
+  for (var i = 1; i < rows.length; i++) {
+    if (String(rows[i][14] || "").trim().toLowerCase() === target) {
+      var salt = Utilities.getUuid().replace(/-/g, "").slice(0, 16);
+      var stored = salt + ":" + hashWithSalt_(salt, plainPassword);
+      sh.getRange(i + 1, 15).setNumberFormat("@").setValue(target);
+      sh.getRange(i + 1, 16).setNumberFormat("@").setValue(stored);
+      Logger.log("Updated password hash for " + target);
+      return;
+    }
+  }
+  throw new Error("No user found with email: " + target);
+}
+
+function normalizeRole_(rawRole) {
+  var role = String(rawRole || "").toLowerCase().replace(/\s+/g, "");
+  return role === "admin" ? "Admin"
+       : role === "qa" ? "QA"
+       : (role === "contractor/qa" || role === "qa/contractor") ? "Contractor/QA"
+       : "Contractor";
+}
+
+function verifyCredentials_(ss, email, password) {
+  var rows = ss.getSheetByName("Users").getDataRange().getValues();
+  for (var i = 1; i < rows.length; i++) {
+    var rowEmail = String(rows[i][14] || "").trim().toLowerCase();
+    var active = String(rows[i][2] || "").trim().toLowerCase() === "active";
+    if (!rowEmail || rowEmail !== email || !active) continue;
+
+    var storedHash = String(rows[i][15] || "").trim();
+    var parts = storedHash.split(":");
+    if (parts.length !== 2 || !parts[0] || !parts[1]) continue;
+
+    var computed = hashWithSalt_(parts[0], password);
+    if (!constantTimeEq_(computed, parts[1].toLowerCase())) continue;
+
+    return {
+      row: i + 1,
+      email: rowEmail,
+      name: String(rows[i][0] || "").trim(),
+      role: normalizeRole_(rows[i][3])
+    };
+  }
+  return null;
+}
+
+function validateSession_(ss, token) {
+  if (!token) return null;
+  var raw = CacheService.getScriptCache().get("sess:" + token);
+  if (!raw) return null;
+  var sess;
+  try { sess = JSON.parse(raw); } catch (err) { return null; }
+  if (!sess || !sess.email || !sess.exp || Date.now() > Number(sess.exp)) return null;
+
+  var targetEmail = String(sess.email).trim().toLowerCase();
+  var rows = ss.getSheetByName("Users").getDataRange().getValues();
+  for (var i = 1; i < rows.length; i++) {
+    var rowEmail = String(rows[i][14] || "").trim().toLowerCase();
+    var active = String(rows[i][2] || "").trim().toLowerCase() === "active";
+    if (rowEmail === targetEmail && active) {
+      return {
+        row: i + 1,
+        email: rowEmail,
+        name: String(rows[i][0] || sess.name || "").trim(),
+        role: normalizeRole_(rows[i][3]),
+        exp: Number(sess.exp)
+      };
+    }
+  }
+  return null;
+}
+
+// ===================== ATTENDANCE SCANNER =====================
 function processScan_(ss, data, contractorName, action, when, qid) {
   var tz = Session.getScriptTimeZone();
-  var now = when || new Date();   // queued scans use the time they were actually scanned
+  var now = when || new Date();
   var mark = function () { if (qid) CacheService.getScriptCache().put(qid, "1", 21600); };
   var status = "SUCCESS";
   var failureReason = "";
@@ -155,7 +308,6 @@ function processScan_(ss, data, contractorName, action, when, qid) {
   var isNoQr = !!data.noQr;
   var noQrNote = isNoQr ? "[Manual site selection - No QR]" : "";
 
-  // 2. Verify Site ID, site active, and distance from site
   var siteData = ss.getSheetByName("Sites").getDataRange().getValues();
   var siteFound = false;
 
@@ -166,7 +318,7 @@ function processScan_(ss, data, contractorName, action, when, qid) {
       var targetLat = Number(siteData[j][2]);
       var targetLng = Number(siteData[j][3]);
       var siteActive = String(siteData[j][5]).trim().toLowerCase();
-      var radius = Number(siteData[j][4]);               // each site sets its own radius (column E)
+      var radius = Number(siteData[j][4]);
       if (!isFinite(radius) || radius <= 0) radius = MAX_RADIUS_METRES;
 
       var userLat = data.latitude;
@@ -174,7 +326,6 @@ function processScan_(ss, data, contractorName, action, when, qid) {
       var hasGps = typeof userLat === "number" && typeof userLng === "number";
       var distMeters = 0;
 
-      // Always record where they were, even if the attempt fails
       if (hasGps) {
         distMeters = Math.round(calculateDistance(userLat, userLng, targetLat, targetLng));
         distanceText = distMeters + "m";
@@ -201,7 +352,6 @@ function processScan_(ss, data, contractorName, action, when, qid) {
     failureReason = "Unrecognised Site QR Code";
   }
 
-  // 3. Pair check-outs with the open check-in; block double check-ins
   if (status === "SUCCESS") {
     var sheet = ss.getSheetByName("AuditLog");
     var today = Utilities.formatDate(now, tz, "yyyy-MM-dd");
@@ -213,7 +363,6 @@ function processScan_(ss, data, contractorName, action, when, qid) {
         if (inTime instanceof Date && now <= inTime) {
           return json_({ status: "FAILED", reason: "The check-out time is before the check-in time" });
         }
-        // Same line as the check-in: J Check-Out Time, K Check-Out Dist, L Check-Out Map
         sheet.getRange(openRow, 10, 1, 3).setValues([[now, distanceText, mapsFormula]]);
         var outNotes = [];
         if (when) outNotes.push("Checked out offline, sent later.");
@@ -226,32 +375,23 @@ function processScan_(ss, data, contractorName, action, when, qid) {
         return json_({ status: "SUCCESS", reason: "", name: contractorName });
       }
       if (data.manual) {
-        // "I forgot to check in": record the check-out on its own row, flagged as manual
         return logManualCheckout_(sheet, data, contractorName, scannedSiteId, siteName, distanceText, mapsFormula, tz);
       }
-      // Nothing is logged here: the app asks "did you mean to check in?"
       return json_({ status: "NO_CHECK_IN", reason: "Not checked in at this site today", name: contractorName });
     } else if (openRow) {
-      // Nothing is logged here: the app asks "did you mean to check out?"
       return json_({ status: "ALREADY_CHECKED_IN", reason: "Already checked in at this site today", name: contractorName });
     }
   }
 
-  // 4. Record audit log row (new check-ins, and every failed attempt)
   if (when && status === "SUCCESS" && action === "Check-In") {
     failureReason = "Scanned offline, sent later (scan time " + Utilities.formatDate(when, tz, "HH:mm") + ")";
   }
-  // Successful hours AND failed scans (out of range, GPS off, unknown or inactive site) go in the AuditLog.
-  // Wrong PIN entries are not stored.
   appendLog_(ss, contractorName, action, scannedSiteId, siteName, status, failureReason, distanceText, mapsFormula, when, noQrNote);
   mark();
 
   return json_({ status: status, reason: failureReason, name: contractorName, logged: true });
 }
 
-// Check-out with no check-in. Location has already been verified by the scan or manual site selection.
-// Row is flagged MANUAL so it stands out from standard check-ins. The person's comment
-// (which should include their check-in time and the reason) goes in the Comment column.
 function logManualCheckout_(sheet, data, name, siteId, siteName, distanceText, mapsFormula, tz) {
   var comment = String(data.comment || "").trim().slice(0, 300);
   if (!comment) {
@@ -262,31 +402,25 @@ function logManualCheckout_(sheet, data, name, siteId, siteName, distanceText, m
   }
 
   var now = new Date();
-  var checkInValue = "Not recorded";
-  var reason = "No check-in recorded (forgot to scan)";
-
-  // A "Not recorded" | ... | F MANUAL | G reason | H,I n/a | J-L check-out | M comment
   sheet.appendRow([
-    checkInValue, name, "Check-In (manual)", safe_(siteId), safe_(siteName),
-    "MANUAL", reason, "N/A", "N/A", now, distanceText, mapsFormula, safe_(comment)
+    "Not recorded", name, "Check-In (manual)", safe_(siteId), safe_(siteName),
+    "MANUAL", "No check-in recorded (forgot to scan)", "N/A", "N/A", now, distanceText, mapsFormula, safe_(comment)
   ]);
   return json_({ status: "SUCCESS", reason: "", name: name });
 }
 
-// Most recent successful check-in today, for this person (and site, unless siteId is blank), with no check-out yet.
-// Returns the sheet row number, or 0 if none.
 function findOpenSession_(sheet, name, siteId, todayStr, tz) {
   var last = sheet.getLastRow();
   if (last < 2) return 0;
 
-  var start = Math.max(2, last - 499);            // only look at the latest 500 rows
+  var start = Math.max(2, last - 499);
   var rows = sheet.getRange(start, 1, last - start + 1, 10).getValues();
 
   for (var i = rows.length - 1; i >= 0; i--) {
     var r = rows[i];
     if (!(r[0] instanceof Date)) continue;
     var rowDay = Utilities.formatDate(r[0], tz, "yyyy-MM-dd");
-    if (rowDay < todayStr) break;                 // older than today: nothing further up can match
+    if (rowDay < todayStr) break;
     if (rowDay === todayStr &&
         String(r[1]).trim() === name &&
         r[2] === "Check-In" &&
@@ -299,8 +433,6 @@ function findOpenSession_(sheet, name, siteId, todayStr, tz) {
   return 0;
 }
 
-// Runs automatically every night (see setupAutoLogoutTrigger).
-// Closes any check-in with no check-out once its day's 23:00 cut-off has passed.
 function autoCloseOpenSessions() {
   var tz = Session.getScriptTimeZone();
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName("AuditLog");
@@ -311,7 +443,7 @@ function autoCloseOpenSessions() {
     var last = sheet.getLastRow();
     if (last < 2) return;
 
-    var start = Math.max(2, last - 999);          // latest 1000 rows
+    var start = Math.max(2, last - 999);
     var rows = sheet.getRange(start, 1, last - start + 1, 10).getValues();
     var now = new Date();
 
@@ -322,9 +454,9 @@ function autoCloseOpenSessions() {
 
       var day = Utilities.formatDate(r[0], tz, "yyyy-MM-dd");
       var cutoff = Utilities.parseDate(day + " " + AUTO_LOGOUT_TIME, tz, "yyyy-MM-dd HH:mm");
-      if (now < cutoff) continue;                 // that day's cut-off hasn't happened yet
+      if (now < cutoff) continue;
 
-      var closeTime = r[0] > cutoff ? r[0] : cutoff;   // never earlier than the check-in itself
+      var closeTime = r[0] > cutoff ? r[0] : cutoff;
       sheet.getRange(start + i, 10, 1, 4).setValues([[
         closeTime, "N/A", "N/A", "Failed to log out - auto logged out at " + AUTO_LOGOUT_TIME
       ]]);
@@ -334,8 +466,6 @@ function autoCloseOpenSessions() {
   }
 }
 
-// Run this ONCE by hand from the editor to schedule the nightly auto log-out.
-// Google runs it at some point between 23:00 and 23:30.
 function setupAutoLogoutTrigger() {
   ScriptApp.getProjectTriggers().forEach(function (t) {
     if (t.getHandlerFunction() === "autoCloseOpenSessions") ScriptApp.deleteTrigger(t);
@@ -348,35 +478,13 @@ function setupAutoLogoutTrigger() {
     .create();
 }
 
-function findUser_(ss, pin) {
-  if (!/^\d{4,8}$/.test(pin)) return null;
-  var rows = ss.getSheetByName("Users").getDataRange().getValues();
-  for (var i = 1; i < rows.length; i++) {
-    // Sheets drops leading zeros on numeric PINs, so pad back to 4 digits
-    var stored = String(rows[i][1]).trim().padStart(4, "0");
-    var active = String(rows[i][2]).trim().toLowerCase() === "active";
-    if (stored === pin && active) {
-      var role = String(rows[i][3]).toLowerCase().replace(/\s+/g, "");
-      foundRow_ = i + 1;
-      foundRole_ = role === "admin" ? "Admin"
-                 : role === "qa" ? "QA"
-                 : (role === "contractor/qa" || role === "qa/contractor") ? "Contractor/QA"
-                 : "Contractor";   // blank or anything else = Contractor
-      return String(rows[i][0]).trim();
-    }
-  }
-  return null;
-}
-
 function appendLog_(ss, name, action, siteId, siteName, status, reason, distance, mapsFormula, when, userComment) {
-  // The PIN is deliberately not logged
   ss.getSheetByName("AuditLog").appendRow([
     when || new Date(), name, action, safe_(siteId), safe_(siteName), status, reason, distance, mapsFormula,
     "", "", "", safe_(userComment || "")
   ]);
 }
 
-// Stops scanned text starting with = + - @ being run as a formula in the sheet
 function safe_(v) {
   v = String(v);
   return /^[=+\-@]/.test(v) ? "'" + v : v;
@@ -388,7 +496,6 @@ function json_(obj) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
-// Haversine distance (metres)
 function calculateDistance(lat1, lon1, lat2, lon2) {
   var R = 6371000;
   var dLat = (lat2 - lat1) * Math.PI / 180;
@@ -532,7 +639,6 @@ function handleDiarySave_(ss, data, name) {
     var finalBefore = existingBefore.filter(function (id) { return keepBefore.indexOf(id) >= 0; });
     var finalAfter = existingAfter.filter(function (id) { return keepAfter.indexOf(id) >= 0; });
 
-    // Trash removed photos from this entry
     existingBefore.concat(existingAfter).forEach(function (id) {
       if (finalBefore.indexOf(id) < 0 && finalAfter.indexOf(id) < 0) {
         try { DriveApp.getFileById(id).setTrashed(true); } catch (err) {}
@@ -616,20 +722,14 @@ function handleDiaryDiscard_(ss, data, name) {
 }
 
 // ===================== ADMIN API =====================
-// Every admin request carries a session token issued at PIN login (valid 1 hour, refreshed on use).
-
-function adminOp_(data) {
-  var cache = CacheService.getScriptCache();
-  var admin = cache.get("admin:" + data.token);
-  if (!admin) return json_({ status: "FAILED", reason: "Session expired, please log in again", expired: true });
-  cache.put("admin:" + data.token, admin, 3600);
+function adminOp_(ss, data, admin) {
   var needAdmin = FEATURE_BY_OP[data.op];
-  if (needAdmin && !features_(SpreadsheetApp.getActiveSpreadsheet())[needAdmin]) return json_({ status: "FAILED", reason: "That feature isn't switched on for this account" });
+  if (needAdmin && !features_(ss)[needAdmin]) return json_({ status: "FAILED", reason: "That feature isn't switched on for this account" });
 
   var lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
-    return json_(adminDispatch_(SpreadsheetApp.getActiveSpreadsheet(), data, admin));
+    return json_(adminDispatch_(ss, data, admin));
   } finally {
     lock.releaseLock();
   }
@@ -656,11 +756,11 @@ function adminDispatch_(ss, d, admin) {
         return { row: i + 2, v: a };
       }).filter(function (x) { return x.v[0] !== ""; });
     };
-    return { status: "SUCCESS", Users: read("Users", 14), Sites: read("Sites", 11), features: features_(ss) };
+    return { status: "SUCCESS", Users: read("Users", 15), Sites: read("Sites", 11), features: features_(ss) };
   }
 
   if (d.op === "save" || d.op === "delete") {
-    var tab = d.tab, ncols = tab === "Users" ? 14 : tab === "Sites" ? 11 : 0;
+    var tab = d.tab, ncols = tab === "Users" ? 15 : tab === "Sites" ? 11 : 0;
     if (!ncols) return fail_("Unknown tab");
     var sh = ss.getSheetByName(tab);
 
@@ -677,8 +777,12 @@ function adminDispatch_(ss, d, admin) {
 
     var v = (d.values || []).slice(0, ncols).map(function (x) { return String(x).trim(); });
     while (v.length < ncols) v.push("");
-    if (tab === "Sites" && !v[0]) v[0] = v[1];   // new sites: the Site ID is filled in automatically from the name
-    if (tab === "Users") { v[12] = v[12] === "Off" ? "Off" : "On"; v[13] = v[13] === "Off" ? "Off" : "On"; }
+    if (tab === "Sites" && !v[0]) v[0] = v[1];
+    if (tab === "Users") {
+      v[12] = v[12] === "Off" ? "Off" : "On";
+      v[13] = v[13] === "Off" ? "Off" : "On";
+      v[14] = v[14].toLowerCase();
+    }
     var err = validate_(sh, tab, v, d.row || 0);
     if (err) return fail_(err);
     if (tab === "Sites") { v[2] = Number(v[2]); v[3] = Number(v[3]); v[4] = v[4] === "" ? MAX_RADIUS_METRES : Number(v[4]); }
@@ -686,12 +790,14 @@ function adminDispatch_(ss, d, admin) {
 
     var row = d.row || sh.getLastRow() + 1;
     if (tab === "Users") {
-      sh.getRange(row, 2).setNumberFormat("@");        // keep PIN as text (leading zeros)
-      sh.getRange(row, 5, 1, 8).setNumberFormat("@");  // keep company numbers, phone etc. as text
+      sh.getRange(row, 2).setNumberFormat("@");
+      sh.getRange(row, 5, 1, 8).setNumberFormat("@");
+      sh.getRange(row, 15).setNumberFormat("@");
       if (sh.getRange(1, 5).getValue() === "") {
         sh.getRange(1, 5, 1, 8).setValues([["Business Name", "Address", "Company Reg No", "VAT No", "UTR (CIS)", "Email", "Phone", "Payment Details"]]);
       }
       if (sh.getRange(1, 13).getValue() === "") sh.getRange(1, 13, 1, 2).setValues([["Invoicing", "Invoice History"]]);
+      if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15, 1, 2).setValues([["Email", "Password Hash"]]);
     }
     if (tab === "Sites" && sh.getRange(1, 7).getValue() === "") sh.getRange(1, 7, 1, 5).setValues([["Main Contractor", "Project Number", "Address / Postcode", "Installer", "Payment Setup"]]);
     sh.getRange(row, 1, 1, ncols).setValues([v]);
@@ -703,19 +809,18 @@ function adminDispatch_(ss, d, admin) {
     if (last < 2) return { status: "SUCCESS", rows: [] };
     var start = Math.max(2, last - 2999);
     var vals = sheet.getRange(start, 1, last - start + 1, 14).getValues();
-    var forms = sheet.getRange(start, 1, last - start + 1, 14).getFormulas();   // map links are HYPERLINK formulas
+    var forms = sheet.getRange(start, 1, last - start + 1, 14).getFormulas();
     var rows = [];
     vals.forEach(function (r, i) {
       var f = r.map(function (c) { return c instanceof Date ? Utilities.formatDate(c, tz, fmt) : String(c); });
-      f[8] = mapUrl_(forms[i][8], f[8]);     // check-in map link
-      f[11] = mapUrl_(forms[i][11], f[11]);  // check-out map link
+      f[8] = mapUrl_(forms[i][8], f[8]);
+      f[11] = mapUrl_(forms[i][11], f[11]);
       var day = (f[0].match(/^\d{4}-\d\d-\d\d/) || f[9].match(/^\d{4}-\d\d-\d\d/) || [""])[0];
       if (day && day >= d.from && day <= d.to) rows.push({ row: start + i, v: f });
     });
     return { status: "SUCCESS", rows: rows };
   }
 
-  // Shifts with no check-out, or closed automatically at the nightly cut-off
   if (d.op === "attention") {
     var asheet = ss.getSheetByName("AuditLog"), alast = asheet.getLastRow();
     if (alast < 2) return { status: "SUCCESS", rows: [] };
@@ -771,13 +876,10 @@ function adminDispatch_(ss, d, admin) {
     if (inT && outT && outT <= inT) return fail_("Check-out must be after check-in");
     if (inT) log.getRange(d.row, 1).setValue(inT);
     if (outT) log.getRange(d.row, 10).setValue(outT);
-    // Once a finished row has been edited by an admin its status becomes ADMIN UPDATED.
-    // (Rows still open keep their status so QR check-out and the 23:00 auto log-out keep working.)
     var curStatus = String(log.getRange(d.row, 6).getValue());
     if ((curStatus === "SUCCESS" || curStatus === "MANUAL") && log.getRange(d.row, 10).getValue() !== "") {
       log.getRange(d.row, 6).setValue("ADMIN UPDATED");
     }
-    // Column N (Admin Comments): "[Edited by Name yyyy-MM-dd HH:mm] - whatever the admin typed"
     var extra = String(d.adminComment || "").trim().slice(0, 300);
     var note = "[Edited by " + admin + " " + Utilities.formatDate(new Date(), tz, fmt) + "]" + (extra ? " - " + extra : "");
     log.getRange(d.row, 14).setValue(safe_(note));
@@ -806,7 +908,6 @@ function adminDispatch_(ss, d, admin) {
     return { status: "SUCCESS" };
   }
 
-  // Project overview: every installation with the latest QA report against it, plus reports not tied to a listed installation
   if (d.op === "projectOverview") {
     var psite = String(d.siteId || "").trim();
     var pinst = allInstalls_(ss).filter(function (i) { return i.siteId === psite; });
@@ -821,7 +922,7 @@ function adminDispatch_(ss, d, admin) {
     var used = {};
     var pOut = pinst.map(function (i) {
       var mine = preps.filter(function (p) {
-        return p.pid ? p.pid === i.id : (p.prod === i.product && p.ref && p.ref === i.ref.toLowerCase());   // reports from before installation ids are matched on product + reference
+        return p.pid ? p.pid === i.id : (p.prod === i.product && p.ref && p.ref === i.ref.toLowerCase());
       });
       mine.forEach(function (p) { used[p.row] = true; });
       var last = mine.length ? mine[mine.length - 1] : null;
@@ -851,7 +952,6 @@ function adminDispatch_(ss, d, admin) {
   }
 
   if (d.op === "qaPhotos") {
-    // Photos are read with the script owner's Drive access, so admins don't need Drive sharing to see them
     var ps = ss.getSheetByName("QAReports");
     if (!ps || d.row < 2 || d.row > ps.getLastRow()) return fail_("Report not found");
     var pid = qaPhotoIds_(ps, d.row);
@@ -867,7 +967,6 @@ function adminDispatch_(ss, d, admin) {
   }
 
   if (d.op === "delQa" || d.op === "delQaPhotos") {
-    // Deleting a report (or just its photos) moves the photo files to the Drive bin, which frees the space once the bin empties
     var qsh = ss.getSheetByName("QAReports");
     if (!qsh || d.row < 2 || d.row > qsh.getLastRow() || String(qsh.getRange(d.row, 2).getValue()).trim() !== String(d.key)) {
       return fail_("Report has changed, refresh and try again");
@@ -887,7 +986,6 @@ function adminDispatch_(ss, d, admin) {
   return fail_("Unknown request");
 }
 
-// Pull the web address out of =HYPERLINK("url", "label"); otherwise return the cell text (e.g. "N/A")
 function mapUrl_(formula, shown) {
   var m = String(formula).match(/HYPERLINK\("([^"]+)"/);
   return m ? m[1] : shown;
@@ -898,7 +996,6 @@ function validate_(sh, tab, v, row) {
   if (tab === "Sites" ? !v[1] : !v[0]) return tab === "Sites" ? "Site name is required" : "Name is required";
   var valid = ["Active", "Inactive"];
   if (tab === "Users") {
-    if (!/^\d{4,8}$/.test(v[1])) return "PIN must be 4 to 8 digits";
     if (valid.indexOf(v[2]) < 0) return "Status must be Active or Inactive";
     if (!v[3]) return "Choose at least one role";
     if (["Contractor", "QA", "Contractor/QA", "Admin"].indexOf(v[3]) < 0) return "Role must be Contractor, QA, Contractor/QA or Admin";
@@ -906,9 +1003,9 @@ function validate_(sh, tab, v, row) {
       if (String(v[k] || "").length > (k === 5 || k === 11 ? 300 : 80)) return "One of the details is too long";
     }
     if (v[9] && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v[9])) return "That email address doesn't look right";
-    if (v[3] === "Admin" && v[1].length < 6) return "Admin PINs must be at least 6 digits";
+    if (!v[14] || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v[14])) return "Login email is required and must be valid";
     for (var i = 1; i < existing.length; i++) {
-      if (i + 1 !== row && String(existing[i][1]).trim().padStart(4, "0") === v[1].padStart(4, "0")) return "That PIN is already used";
+      if (i + 1 !== row && String(existing[i][14] || "").trim().toLowerCase() === v[14].toLowerCase()) return "That login email is already used";
     }
   } else {
     var lat = Number(v[2]), lng = Number(v[3]);
@@ -928,9 +1025,6 @@ function validate_(sh, tab, v, row) {
 }
 
 // ===================== QUALITY ASSURANCE =====================
-// Reports go to the "QAReports" tab (created automatically); photos go to a Drive folder "Site QA Photos".
-// Run setupQaFolder once from the editor to grant Drive permission, then deploy a new version.
-
 function activeSites_(ss) {
   return ss.getSheetByName("Sites").getDataRange().getValues().slice(1)
     .filter(function (r) { return String(r[0]).trim() && ["active", "true"].indexOf(String(r[5]).trim().toLowerCase()) >= 0; })
@@ -951,7 +1045,6 @@ function handleQa_(ss, data, name) {
   var site = activeSites_(ss).filter(function (s) { return s.id === siteId; })[0];
   if (!site) return json_({ status: "FAILED", reason: "Please choose a valid, active project" });
 
-  // A listed installation (set up by the office) decides the product and details; otherwise it is an ad hoc entry typed by the inspector
   var inst = null, instId = String(data.installId || "").trim();
   if (instId) {
     inst = allInstalls_(ss).filter(function (i) { return i.id === instId && i.siteId === siteId; })[0];
@@ -963,7 +1056,7 @@ function handleQa_(ss, data, name) {
   var det = inst ? { ref: inst.ref, phase: inst.phase, level: inst.level, drawings: inst.drawings }
                  : { ref: clip(data.ref, 80), phase: clip(data.phase, 40), level: clip(data.level, 60), drawings: clip(data.drawings, 200) };
   if (!det.ref) return json_({ status: "FAILED", reason: "Please enter a reference for the installation" });
-  if (data.viaProgress) {   // QA from the Progress page needs every stage ticked first
+  if (data.viaProgress) {
     var gate = progressGate_(ss, inst ? inst.id : "");
     if (gate) return json_({ status: "FAILED", reason: gate });
   }
@@ -980,7 +1073,7 @@ function handleQa_(ss, data, name) {
     var allowed = type === "ACCEPT" ? ["ACCEPT", "DECLINE"] : type === "TEXT" ? ["TEXT"] : ["PASS", "FAIL", "NA"];
     if (allowed.indexOf(res) < 0) return json_({ status: "FAILED", reason: "Invalid check result" });
     if (res === "FAIL" || res === "DECLINE") overall = "FAIL";
-    var title = q ? q.title : String(c.item || "").slice(0, 80);   // a question deleted while the form was open keeps the wording the person saw
+    var title = q ? q.title : String(c.item || "").slice(0, 80);
     var notes = String(c.notes || "").replace(/\s+/g, " ").trim().slice(0, type === "TEXT" ? 500 : 300);
     if (type === "TEXT" && !notes) return json_({ status: "FAILED", reason: "Please answer \"" + title + "\"" });
     var photoOn = q ? q.photoOn : ["PASS", "FAIL"];
@@ -996,7 +1089,6 @@ function handleQa_(ss, data, name) {
   var extra = String(data.extra || "").trim().slice(0, 500);
   var general = Array.isArray(data.photos) ? data.photos.slice(0, 6) : [];
 
-  // check every photo before saving any of them
   var everyPhoto = general.slice();
   checkPhotos.forEach(function (arr) { everyPhoto = everyPhoto.concat(arr); });
   for (var p = 0; p < everyPhoto.length; p++) {
@@ -1024,12 +1116,6 @@ function handleQa_(ss, data, name) {
     sh.appendRow(["Timestamp", "Inspector", "Site ID", "Site Name", "Overall", "Checks", "Photos", "Check Photos", "Additional Notes", "Report Type", "Main Contractor", "Project Number", "Installer", "Address", "Installation Ref", "Phase", "Elevation / Level", "Drawings", "Ad Hoc", "Installation ID"]);
     sh.setFrozenRows(1);
   }
-  if (sh.getRange(1, 8).getValue() === "") sh.getRange(1, 8, 1, 2).setValues([["Check Photos", "Additional Notes"]]);
-  if (sh.getRange(1, 10).getValue() === "") sh.getRange(1, 10).setValue("Report Type");
-  if (sh.getRange(1, 11).getValue() === "") sh.getRange(1, 11, 1, 4).setValues([["Main Contractor", "Project Number", "Installer", "Address"]]);
-  if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15, 1, 5).setValues([["Installation Ref", "Phase", "Elevation / Level", "Drawings", "Ad Hoc"]]);
-  if (sh.getRange(1, 20).getValue() === "") sh.getRange(1, 20).setValue("Installation ID");
-  // G = extra photos (links), H = one list of photo file ids per check, I = additional notes, J = report type, K = main contractor (as it was when submitted)
   sh.appendRow([new Date(), name, safe_(siteId), safe_(site.name), overall, safe_(lines.join("\n")), urls.join("\n"), JSON.stringify(checkIds), safe_(extra), reportType, safe_(site.contractor), safe_(site.projectNo), safe_(site.installer), safe_(site.address),
                 safe_(det.ref), safe_(det.phase), safe_(det.level), safe_(det.drawings), inst ? "No" : "Yes", inst ? inst.id : ""]);
   return json_({ status: "SUCCESS", reason: "", name: name });
@@ -1048,7 +1134,6 @@ function qaReadPhoto_(id) {
   } catch (err) { return null; }
 }
 
-// every photo file id on a report row: extra photos (column G) and the per-check photos (column H)
 function qaPhotoIds_(sh, row) {
   var ids = (String(sh.getRange(row, 7).getValue()).match(/\/d\/[\w-]+/g) || []).map(function (m) { return m.slice(3); });
   var perCheck = [];
@@ -1057,9 +1142,6 @@ function qaPhotoIds_(sh, row) {
 }
 
 // ===================== CONTRACTOR HOURS & INVOICES =====================
-// Hours come from the AuditLog (completed shifts only). Invoices are saved on the "Invoices" tab.
-// Shifts with no check-out, or auto-closed at 23:00 ("Failed to log out"), are not billable until an admin corrects them.
-
 function validRange_(from, to) {
   var re = /^\d{4}-\d\d-\d\d$/;
   if (!re.test(from) || !re.test(to) || from > to) return false;
@@ -1123,7 +1205,6 @@ function userDetails_(ss, name) {
   return {};
 }
 
-// Users columns M (Invoicing) and N (Invoice History): anything other than "Off" means on
 function userSettings_(ss, name) {
   var rows = ss.getSheetByName("Users").getDataRange().getValues().slice(1);
   for (var i = 0; i < rows.length; i++) {
@@ -1184,11 +1265,11 @@ function handleInvoice_(ss, data, name) {
       sh.setFrozenRows(1);
     }
     var now = new Date();
-    var existing = findInvoice_(ss, name, from, to);   // resubmitting the same period updates that invoice
+    var existing = findInvoice_(ss, name, from, to);
     var id = existing ? existing.id : "INV-" + Utilities.formatDate(now, tz, "yyMMdd-HHmmss");
     var row = existing ? existing.row : sh.getLastRow() + 1;
-    sh.getRange(row, 4, 1, 2).setNumberFormat("@");   // keep period dates as text
-    var details = userDetails_(ss, name);   // snapshot, so later edits to the user don't change past invoices
+    sh.getRange(row, 4, 1, 2).setNumberFormat("@");
+    var details = userDetails_(ss, name);
     if (sh.getRange(1, 10).getValue() === "") sh.getRange(1, 10).setValue("Details");
     sh.getRange(row, 1, 1, 10).setValues([[id, now, safe_(name), from, to, totalHours, totalAmount, "Submitted", JSON.stringify(days), JSON.stringify(details)]]);
     return json_({
@@ -1200,8 +1281,6 @@ function handleInvoice_(ss, data, name) {
   }
 }
 
-// UK tax year runs 6 April to 5 April. Contractors see the current and the previous tax year of invoices
-// (so they can do year-to-date totals and still have last year's figures for their tax return).
 function taxYearStart_(day) {
   var y = Number(day.slice(0, 4));
   return (day.slice(5) >= "04-06" ? y : y - 1) + "-04-06";
@@ -1228,9 +1307,9 @@ function handleMyInvoices_(ss, name) {
       });
     });
   }
-  list.sort(function (a, b) { return a.submitted < b.submitted ? 1 : -1; });   // newest first
+  list.sort(function (a, b) { return a.submitted < b.submitted ? 1 : -1; });
 
-  if (!set.history) {   // history switched off for this person: show the most recent invoice only
+  if (!set.history) {
     return json_({ status: "SUCCESS", history: false, invoices: list.slice(0, 1) });
   }
 
@@ -1247,9 +1326,6 @@ function handleMyInvoices_(ss, name) {
 }
 
 // ===================== CONTRACTOR'S OWN DETAILS =====================
-// A contractor can edit the invoice details in Users columns E-L for their own row only.
-// Name, PIN, status, roles and invoicing settings can only be changed by an admin.
-
 function detailsAt_(ss, row) {
   var r = ss.getSheetByName("Users").getRange(row, 1, 1, 14).getValues()[0].map(String);
   return { business: r[4] || "", address: r[5] || "", regNo: r[6] || "", vat: r[7] || "", utr: r[8] || "", email: r[9] || "", phone: r[10] || "", payment: r[11] || "" };
@@ -1274,13 +1350,7 @@ function handleSaveDetails_(ss, data) {
   return json_({ status: "SUCCESS", details: detailsAt_(ss, foundRow_) });
 }
 
-// ===================== QA CHECKLIST (editable by admins) =====================
-// QAQuestions tab: A ID | B Question | C Description | D Status | E Report | F Answer type | G Mandatory | H Photo required on
-// Report = Windows / Curtain Walling. Answer type = PASSFAIL / ACCEPT / TEXT. Photo required on = e.g. "PASS,FAIL" or "NONE".
-// Blank cells in E-H on older rows mean: Windows, PASSFAIL, mandatory, photo on PASS and FAIL.
-// A submitted report stores the question wording as plain text at the time it was completed,
-// so editing, re-ordering or deleting questions never changes reports that already exist.
-
+// ===================== QA CHECKLIST =====================
 var QA_REPORTS = ["Windows", "Doors", "Curtain Walling"];
 var QA_PHOTO_VALUES = { PASSFAIL: ["PASS", "FAIL"], ACCEPT: ["ACCEPT", "DECLINE"], TEXT: ["TEXT"] };
 
@@ -1294,9 +1364,6 @@ function qaQuestionsSheet_(ss) {
      ["seals", "Weather Seals & Gaskets", "Inspect external and internal seals for integrity.", "Active", "Windows", "PASSFAIL", "Yes", "PASS,FAIL"],
      ["hardware", "Hardware Functionality", "Confirm correct operation of all window/door hardware.", "Active", "Windows", "PASSFAIL", "Yes", "PASS,FAIL"]
     ].forEach(function (r) { sh.appendRow(r); });
-  }
-  if (sh.getRange(1, 5).getValue() === "") {
-    sh.getRange(1, 5, 1, 4).setValues([["Report", "Answer Type", "Mandatory", "Photo Required On"]]);
   }
   return sh;
 }
@@ -1372,7 +1439,7 @@ function qaAdminOp_(ss, d) {
     var idx = d.row - 2;
     if (idx < 0 || idx >= vals.length) return fail_("Question not found");
     var rep = qDef_(vals[idx], d.row).report, step = Number(d.dir) < 0 ? -1 : 1, j = idx + step;
-    while (j >= 0 && j < vals.length && qDef_(vals[j], j + 2).report !== rep) j += step;   // swap with the next question in the same report
+    while (j >= 0 && j < vals.length && qDef_(vals[j], j + 2).report !== rep) j += step;
     if (j < 0 || j >= vals.length) return { status: "SUCCESS" };
     sh.getRange(d.row, 1, 1, 8).setValues([vals[j]]);
     sh.getRange(j + 2, 1, 1, 8).setValues([vals[idx]]);
@@ -1382,19 +1449,15 @@ function qaAdminOp_(ss, d) {
   return fail_("Unknown request");
 }
 
-// ===================== INSTALLATIONS (set up by the office, chosen in the QA form) =====================
-// Installations tab: A ID | B Site ID | C Product | D Reference | E Phase | F Elevation / Level | G Drawings | H Status
-// Submitted reports keep a copy of these details, so editing or deleting an installation never changes old reports.
-
+// ===================== INSTALLATIONS =====================
 function installSheet_(ss) {
   var sh = ss.getSheetByName("Installations");
   if (!sh) {
     sh = ss.insertSheet("Installations");
     sh.appendRow(["ID", "Site ID", "Product", "Reference", "Phase", "Elevation / Level", "Drawings", "Status", "Length (mm)", "Height (mm)", "Price Override"]);
     sh.setFrozenRows(1);
-    sh.getRange(2, 1, sh.getMaxRows() - 1, 8).setNumberFormat("@");   // keep references like 4404 as text
+    sh.getRange(2, 1, sh.getMaxRows() - 1, 8).setNumberFormat("@");
   }
-  if (sh.getRange(1, 9).getValue() === "") sh.getRange(1, 9, 1, 3).setValues([["Length (mm)", "Height (mm)", "Price Override"]]);
   return sh;
 }
 
@@ -1467,8 +1530,6 @@ function installAdminOp_(ss, d) {
   return fail_("Unknown request");
 }
 
-// One QAReports row as the list the dashboard uses: [time, inspector, site id, site name, overall, checks, photo count, notes,
-// report type, contractor, project no, installer, address, installation ref, phase, level, drawings, ad hoc, installation id]
 function qaRowV_(r, tz) {
   var ts = r[0] instanceof Date ? Utilities.formatDate(r[0], tz, "yyyy-MM-dd HH:mm") : String(r[0]);
   var n = (String(r[6]).match(/\/d\/[\w-]+/g) || []).length;
@@ -1479,10 +1540,6 @@ function qaRowV_(r, tz) {
 }
 
 // ===================== PAYMENT STAGES & PRICING =====================
-// Sites column K holds each project's payment setup as JSON: {"stages":[{"id","name","pct"}],"rates":{"Windows":n,"Doors":n,"Curtain Walling":n}}
-// InstallStages tab: A Install ID | B Stage ID | C Completed | D By   (one row per ticked stage; unticking removes the row)
-// Price = length x height (mm -> m2) x the project's rate for that product, unless the installation has a price override.
-
 function stagesSheet_(ss) {
   var sh = ss.getSheetByName("InstallStages");
   if (!sh) {
@@ -1493,7 +1550,6 @@ function stagesSheet_(ss) {
   return sh;
 }
 
-// { installId: [stageId, ...] }
 function doneStages_(ss) {
   var map = {}, sh = stagesSheet_(ss);
   if (sh.getLastRow() < 2) return map;
@@ -1506,7 +1562,6 @@ function doneStages_(ss) {
   return map;
 }
 
-// The project's stages and rates, or null when stage tracking isn't set up for it
 function siteSetup_(ss, siteId) {
   var rows = ss.getSheetByName("Sites").getDataRange().getValues().slice(1);
   for (var i = 0; i < rows.length; i++) {
@@ -1526,7 +1581,6 @@ function calcInstall_(inst, setup) {
   return { area: Math.round(area * 10000) / 10000, price: Math.round(price * 100) / 100 };
 }
 
-// "" when every stage is ticked, otherwise the reason the QA inspection isn't available yet
 function progressGate_(ss, installId) {
   var inst = allInstalls_(ss).filter(function (i) { return i.id === installId; })[0];
   if (!inst) return "Choose a listed installation";
@@ -1537,7 +1591,6 @@ function progressGate_(ss, installId) {
   return missing.length ? "All stages must be ticked before the QA inspection" : "";
 }
 
-// What the phone shows: stages and ticks only, never prices
 function progressList_(ss, siteId) {
   var site = activeSites_(ss).filter(function (s) { return s.id === siteId; })[0];
   if (!site) return { status: "FAILED", reason: "Please choose a valid, active project" };
@@ -1568,7 +1621,7 @@ function stageSetCore_(ss, installId, stageId, done, who) {
   var sh = stagesSheet_(ss), found = [];
   var vals = sh.getLastRow() > 1 ? sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues() : [];
   vals.forEach(function (r, i) { if (String(r[0]).trim() === installId && String(r[1]).trim() === stageId) found.push(i + 2); });
-  if (!done && found.length) {   // a stage that is on an application (awaiting response or agreed) can't be unticked
+  if (!done && found.length) {
     var appNo = {};
     allApps_(ss).forEach(function (a) { appNo[a.id] = a.no; });
     var hit = allAppLines_(ss).filter(function (l) { return l.installId === installId && l.stageId === stageId && l.agreed !== "No"; })[0];
@@ -1626,11 +1679,6 @@ function paySave_(ss, d) {
 }
 
 // ===================== APPLICATIONS FOR PAYMENT =====================
-// Applications tab: A App ID | B Site ID | C No | D Created | E By | F Status ("Awaiting response" / "Responded") | G Responded | H Notes
-// ApplicationLines tab: one row per claimed stage. Names, percentages and amounts are frozen when the application is generated.
-// K Agreed: blank = awaiting the main contractor, Yes = agreed, No = declined (the stage is offered again on the next application).
-// A new application takes every ticked stage that is not already awaiting a response or agreed.
-
 function appSheets_(ss) {
   var a = ss.getSheetByName("Applications");
   if (!a) {
@@ -1671,7 +1719,6 @@ function allApps_(ss) {
   return out;
 }
 
-// Same split as the dashboard: the last stage takes any rounding pence
 function stageAmounts_(price, stages) {
   var total = Math.round(price * 100), left = total;
   return stages.map(function (s, i) {
@@ -1681,18 +1728,17 @@ function stageAmounts_(price, stages) {
   });
 }
 
-// Everything ticked that a new application would claim, plus ticked stages skipped because they have no price yet
 function eligibleLines_(ss, siteId) {
   var setup = siteSetup_(ss, siteId);
   if (!setup) return null;
   var done = doneStages_(ss), claim = {}, out = [], skipped = [];
-  allAppLines_(ss).forEach(function (l) { claim[l.installId + "|" + l.stageId] = l; });   // the latest claim on each stage wins
+  allAppLines_(ss).forEach(function (l) { claim[l.installId + "|" + l.stageId] = l; });
   allInstalls_(ss).filter(function (i) { return i.siteId === siteId && i.active; }).forEach(function (inst) {
     var amounts = stageAmounts_(calcInstall_(inst, setup).price, setup.stages);
     setup.stages.forEach(function (st, k) {
       if ((done[inst.id] || []).indexOf(st.id) < 0) return;
       var prev = claim[inst.id + "|" + st.id];
-      if (prev && prev.agreed !== "No") return;   // already awaiting a response or agreed
+      if (prev && prev.agreed !== "No") return;
       if (!(amounts[k] > 0)) { skipped.push(inst.ref + " - " + st.name); return; }
       out.push({ installId: inst.id, stageId: st.id, ref: inst.ref, product: inst.product, stage: st.name, pct: st.pct, amount: amounts[k], carried: !!prev });
     });
@@ -1701,8 +1747,6 @@ function eligibleLines_(ss, siteId) {
 }
 
 function appAdminOp_(ss, d, admin) {
-  var tz = Session.getScriptTimeZone();
-
   if (d.op === "appList") {
     var siteId = String(d.siteId || "").trim();
     var setup = siteSetup_(ss, siteId);
@@ -1763,7 +1807,7 @@ function appAdminOp_(ss, d, admin) {
     var net = r2(agreedL.reduce(function (t, l) { return t + l.amount; }, 0));
     var ret = r2(net * retPct / 100), taxable = r2(net - ret), vat = reverse ? 0 : r2(taxable * vatPct / 100), cis = r2(taxable * cisPct / 100), total = r2(taxable + vat - cis);
     var maxN = 0;
-    allProjInvoices_(ss).forEach(function (iv) { var m = iv.id.match(/(\d+)$/); if (m && Number(m[1]) > maxN) maxN = Number(m[1]); });   // cancelled numbers are never reused
+    allProjInvoices_(ss).forEach(function (iv) { var m = iv.id.match(/(\d+)$/); if (m && Number(m[1]) > maxN) maxN = Number(m[1]); });
     var invId = INVOICE_PREFIX + String(maxN + 1).padStart(4, "0");
     var snap = agreedL.map(function (l) { return { product: l.product, ref: l.ref, stage: l.stage, pct: l.pct, amount: l.amount }; });
     projInvSheet_(ss).appendRow([invId, iapp.siteId, iapp.id, new Date(), admin, net, retPct, ret, vatPct, vat, cisPct, cis, total, reverse ? "Yes" : "No",
@@ -1807,13 +1851,8 @@ function appAdminOp_(ss, d, admin) {
   return fail_("Unknown request");
 }
 
-// ===================== PROJECT INVOICES (raised once the main contractor has agreed an application) =====================
-// ProjectInvoices tab: A Invoice No | B Site ID | C App ID | D Date | E By | F Net | G Retention % | H Retention | I VAT % | J VAT | K CIS % | L CIS | M Total due | N Reverse charge | O Notes | P Status | Q Lines (JSON)
-// One invoice per application, made from its agreed lines. Totals and lines are frozen on the invoice. A cancelled invoice keeps its number
-// (numbers are never reused) and frees its lines so the application can be corrected and invoiced again.
-// Total due = (net - retention) + VAT - CIS. Check the VAT / CIS treatment with the client before relying on these figures.
-
-var INVOICE_PREFIX = "IGL-";   // invoice numbers run IGL-0001, IGL-0002 ... across all projects
+// ===================== PROJECT INVOICES =====================
+var INVOICE_PREFIX = "IGL-";
 
 function projInvSheet_(ss) {
   var sh = ss.getSheetByName("ProjectInvoices");
@@ -1841,13 +1880,7 @@ function allProjInvoices_(ss) {
   return out;
 }
 
-// ===================== FEATURE SWITCHES (set per client from the superadmin) =====================
-// Which sections a client has: attendance, qa, progress (installations, stages & rates, Progress page), applications (applications + project invoices),
-// hours (contractor hours & invoices), qr (QR generator), diary (daily diary). "applications" only works when "progress" is on.
-// Source: the superadmin registry when the Script Properties REGISTRY_URL, CLIENT_ID and CLIENT_KEY are set (cached 5 minutes, with the last
-// known answer used if the registry can't be reached), otherwise the "Settings" tab in this sheet (Feature | On/Off). Nothing configured = everything on.
-// The app hides switched-off sections AND this script refuses their requests.
-
+// ===================== FEATURE SWITCHES =====================
 var FEATURE_KEYS = ["attendance", "qa", "progress", "applications", "hours", "qr", "diary"];
 
 var FEATURE_BY_TYPE = { log: "attendance", hours: "hours", invoice: "hours", myInvoices: "hours", myDetails: "hours", saveDetails: "hours",
@@ -1900,20 +1933,4 @@ function featuresFromSheet_(ss) {
     if (k) out[k] = String(r[1]).trim().toLowerCase() !== "off";
   });
   return out;
-}
-
-// Run this once by hand from the editor (select testFeatures, Run). It asks Google for permission to contact the superadmin
-// (a web app can't do that itself, so without this step the switches silently never apply) and logs the switches it found.
-function testFeatures() {
-  CacheService.getScriptCache().remove("features");
-  CacheService.getScriptCache().remove("features_last");
-  var p = PropertiesService.getScriptProperties();
-  Logger.log("REGISTRY_URL=" + p.getProperty("REGISTRY_URL") + " CLIENT_ID=" + p.getProperty("CLIENT_ID") + " CLIENT_KEY set=" + !!p.getProperty("CLIENT_KEY"));
-  if (p.getProperty("REGISTRY_URL")) {
-    var res = UrlFetchApp.fetch(p.getProperty("REGISTRY_URL").replace(/\/+$/, "") + "/api/features?client=" + encodeURIComponent(p.getProperty("CLIENT_ID") || ""),
-                                { headers: { "X-Client-Key": p.getProperty("CLIENT_KEY") || "" }, muteHttpExceptions: true });
-    Logger.log("Superadmin answered " + res.getResponseCode() + ": " + res.getContentText());
-  }
-  CacheService.getScriptCache().remove("features");
-  Logger.log("Switches in use: " + JSON.stringify(features_(SpreadsheetApp.getActiveSpreadsheet())));
 }
