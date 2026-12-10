@@ -2,7 +2,7 @@
 //  Users:    A Name | B LegacyPIN | C Status ("Active") | D Role | E-L invoice details | M Invoicing | N Invoice History | O Email | P PasswordHash (salt:hex)
 //  Sites:    A SiteID | B SiteName | C Latitude | D Longitude | E RadiusMetres (blank = default) | F Status ("Active" or "Inactive") | G Main Contractor | H Project Number | I Address / Postcode | J Installer | K Payment Setup (JSON: stages, rates per m2)
 //  AuditLog: A Timestamp | B Name | C Action | D Site ID | E Site Name | F Status | G Reason | H Dist | I Google Maps Link
-//            | J Check-Out Time | K Check-Out Dist | L Check-Out Map | M User Comments | N Admin Comments
+//            | J Check-Out Time | K Check-Out Dist | L Check-Out Map | M User Comments | N Admin Comments | O Check-In Method ("QR" / "Dropdown" / "Admin")
 //  QAReports:   A Timestamp | B Inspector | C Site ID | D Site Name | E Overall | F Checks | G Photos | H Check Photos | I Additional Notes | J Report Type | K Main Contractor | L Project Number | M Installer | N Address | O Installation Ref | P Phase | Q Elevation / Level | R Drawings | S Ad Hoc | T Installation ID
 //  QAQuestions: A ID | B Question | C Description | D Status | E Report | F Answer Type | G Mandatory | H Photo Required On
 //  Installations: A ID | B Site ID | C Product | D Reference | E Phase | F Elevation / Level | G Drawings | H Status | I Length (mm) | J Height (mm) | K Price Override  (set up by the office)
@@ -306,6 +306,7 @@ function processScan_(ss, data, contractorName, action, when, qid) {
   var scannedSiteId = String(data.siteId || "").trim();
   var siteName = "N/A";
   var isNoQr = !!data.noQr;
+  var method = isNoQr ? "Dropdown" : "QR";
   var noQrNote = isNoQr ? "[Manual site selection - No QR]" : "";
 
   var siteData = ss.getSheetByName("Sites").getDataRange().getValues();
@@ -386,7 +387,7 @@ function processScan_(ss, data, contractorName, action, when, qid) {
   if (when && status === "SUCCESS" && action === "Check-In") {
     failureReason = "Scanned offline, sent later (scan time " + Utilities.formatDate(when, tz, "HH:mm") + ")";
   }
-  appendLog_(ss, contractorName, action, scannedSiteId, siteName, status, failureReason, distanceText, mapsFormula, when, noQrNote);
+  appendLog_(ss, contractorName, action, scannedSiteId, siteName, status, failureReason, distanceText, mapsFormula, when, noQrNote, method);
   mark();
 
   return json_({ status: status, reason: failureReason, name: contractorName, logged: true });
@@ -397,6 +398,7 @@ function logManualCheckout_(sheet, data, name, siteId, siteName, distanceText, m
   if (!comment) {
     return json_({ status: "FAILED", reason: "Please explain why you didn't check in" });
   }
+  var method = data.noQr ? "Dropdown" : "QR";
   if (data.noQr) {
     comment = (comment + " [Manual site selection - No QR]").trim().slice(0, 300);
   }
@@ -404,7 +406,7 @@ function logManualCheckout_(sheet, data, name, siteId, siteName, distanceText, m
   var now = new Date();
   sheet.appendRow([
     "Not recorded", name, "Check-In (manual)", safe_(siteId), safe_(siteName),
-    "MANUAL", "No check-in recorded (forgot to scan)", "N/A", "N/A", now, distanceText, mapsFormula, safe_(comment)
+    "MANUAL", "No check-in recorded (forgot to scan)", "N/A", "N/A", now, distanceText, mapsFormula, safe_(comment), "", method
   ]);
   return json_({ status: "SUCCESS", reason: "", name: name });
 }
@@ -478,10 +480,12 @@ function setupAutoLogoutTrigger() {
     .create();
 }
 
-function appendLog_(ss, name, action, siteId, siteName, status, reason, distance, mapsFormula, when, userComment) {
-  ss.getSheetByName("AuditLog").appendRow([
+function appendLog_(ss, name, action, siteId, siteName, status, reason, distance, mapsFormula, when, userComment, method) {
+  var sh = ss.getSheetByName("AuditLog");
+  if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15).setValue("Check-In Method");
+  sh.appendRow([
     when || new Date(), name, action, safe_(siteId), safe_(siteName), status, reason, distance, mapsFormula,
-    "", "", "", safe_(userComment || "")
+    "", "", "", safe_(userComment || ""), "", method || "QR"
   ]);
 }
 
@@ -808,13 +812,16 @@ function adminDispatch_(ss, d, admin) {
     var sheet = ss.getSheetByName("AuditLog"), last = sheet.getLastRow();
     if (last < 2) return { status: "SUCCESS", rows: [] };
     var start = Math.max(2, last - 2999);
-    var vals = sheet.getRange(start, 1, last - start + 1, 14).getValues();
-    var forms = sheet.getRange(start, 1, last - start + 1, 14).getFormulas();
+    var vals = sheet.getRange(start, 1, last - start + 1, 15).getValues();
+    var forms = sheet.getRange(start, 1, last - start + 1, 15).getFormulas();
     var rows = [];
     vals.forEach(function (r, i) {
       var f = r.map(function (c) { return c instanceof Date ? Utilities.formatDate(c, tz, fmt) : String(c); });
       f[8] = mapUrl_(forms[i][8], f[8]);
       f[11] = mapUrl_(forms[i][11], f[11]);
+      if (!f[14]) {
+        f[14] = String(f[12] || "").indexOf("[Manual site selection - No QR]") >= 0 ? "Dropdown" : "QR";
+      }
       var day = (f[0].match(/^\d{4}-\d\d-\d\d/) || f[9].match(/^\d{4}-\d\d-\d\d/) || [""])[0];
       if (day && day >= d.from && day <= d.to) rows.push({ row: start + i, v: f });
     });
@@ -859,7 +866,7 @@ function adminDispatch_(ss, d, admin) {
     var sExtra = String(d.adminComment || "").trim().slice(0, 300);
     ss.getSheetByName("AuditLog").appendRow([
       sIn, who, "Check-In", safe_(site.id), safe_(site.name), "ADMIN UPDATED", "Shift added by admin", "N/A", "N/A",
-      sOut, "N/A", "N/A", "", safe_(sNote + (sExtra ? " - " + sExtra : ""))
+      sOut, "N/A", "N/A", "", safe_(sNote + (sExtra ? " - " + sExtra : "")), "Admin"
     ]);
     return { status: "SUCCESS" };
   }
