@@ -1941,3 +1941,136 @@ function featuresFromSheet_(ss) {
   });
   return out;
 }
+
+// ===================== DEV SETUP & MIGRATION HELPERS =====================
+
+/**
+ * 1. Run this ONCE from the Apps Script toolbar to create any missing tabs,
+ *    add all expected row-1 headers (including Users O/P & AuditLog O/P),
+ *    set plain-text formatting, and create the Drive folders & auto-logout trigger.
+ */
+function setupDevEnvironment() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  // --- Users tab ---
+  var users = ss.getSheetByName("Users");
+  if (!users) {
+    users = ss.insertSheet("Users");
+    users.appendRow([
+      "Name", "LegacyPIN", "Status", "Role",
+      "Business Name", "Address", "Company Reg No", "VAT No", "UTR (CIS)", "Invoice Email", "Phone", "Payment Details",
+      "Invoicing", "Invoice History", "Email", "Password Hash"
+    ]);
+    users.setFrozenRows(1);
+  } else {
+    var uHeaders = [
+      "Name", "LegacyPIN", "Status", "Role",
+      "Business Name", "Address", "Company Reg No", "VAT No", "UTR (CIS)", "Invoice Email", "Phone", "Payment Details",
+      "Invoicing", "Invoice History", "Email", "Password Hash"
+    ];
+    for (var u = 0; u < uHeaders.length; u++) {
+      if (users.getRange(1, u + 1).getValue() === "") {
+        users.getRange(1, u + 1).setValue(uHeaders[u]);
+      }
+    }
+    users.setFrozenRows(1);
+  }
+  users.getRange(2, 2, Math.max(1, users.getMaxRows() - 1), 1).setNumberFormat("@");
+  users.getRange(2, 5, Math.max(1, users.getMaxRows() - 1), 8).setNumberFormat("@");
+  users.getRange(2, 15, Math.max(1, users.getMaxRows() - 1), 2).setNumberFormat("@");
+
+  // --- Sites tab ---
+  var sites = ss.getSheetByName("Sites");
+  if (!sites) {
+    sites = ss.insertSheet("Sites");
+    sites.appendRow([
+      "SiteID", "SiteName", "Latitude", "Longitude", "RadiusMetres", "Status",
+      "Main Contractor", "Project Number", "Address / Postcode", "Installer", "Payment Setup"
+    ]);
+    sites.setFrozenRows(1);
+  } else {
+    var sHeaders = [
+      "SiteID", "SiteName", "Latitude", "Longitude", "RadiusMetres", "Status",
+      "Main Contractor", "Project Number", "Address / Postcode", "Installer", "Payment Setup"
+    ];
+    for (var s = 0; s < sHeaders.length; s++) {
+      if (sites.getRange(1, s + 1).getValue() === "") {
+        sites.getRange(1, s + 1).setValue(sHeaders[s]);
+      }
+    }
+    sites.setFrozenRows(1);
+  }
+
+  // --- AuditLog tab (includes both O: Check-In Method & P: Check-Out Method) ---
+  var audit = ss.getSheetByName("AuditLog");
+  var aHeaders = [
+    "Timestamp", "Name", "Action", "Site ID", "Site Name", "Status", "Reason",
+    "Dist", "Google Maps Link", "Check-Out Time", "Check-Out Dist", "Check-Out Map",
+    "User Comments", "Admin Comments", "Check-In Method", "Check-Out Method"
+  ];
+  if (!audit) {
+    audit = ss.insertSheet("AuditLog");
+    audit.appendRow(aHeaders);
+    audit.setFrozenRows(1);
+  } else {
+    for (var a = 0; a < aHeaders.length; a++) {
+      if (audit.getRange(1, a + 1).getValue() === "") {
+        audit.getRange(1, a + 1).setValue(aHeaders[a]);
+      }
+    }
+    audit.setFrozenRows(1);
+  }
+
+  // --- QAReports tab ---
+  var qaRep = ss.getSheetByName("QAReports");
+  if (!qaRep) {
+    qaRep = ss.insertSheet("QAReports");
+    qaRep.appendRow([
+      "Timestamp", "Inspector", "Site ID", "Site Name", "Overall", "Checks", "Photos", "Check Photos",
+      "Additional Notes", "Report Type", "Main Contractor", "Project Number", "Installer", "Address",
+      "Installation Ref", "Phase", "Elevation / Level", "Drawings", "Ad Hoc", "Installation ID"
+    ]);
+    qaRep.setFrozenRows(1);
+  }
+
+  // --- Feature & Workflow tabs (calls your existing sheet initializers) ---
+  qaQuestionsSheet_(ss);
+  installSheet_(ss);
+  stagesSheet_(ss);
+  appSheets_(ss);
+  projInvSheet_(ss);
+  diarySheet_(ss);
+  featuresFromSheet_(ss);
+
+  // --- Invoices (contractor hours invoices) ---
+  var inv = ss.getSheetByName("Invoices");
+  if (!inv) {
+    inv = ss.insertSheet("Invoices");
+    inv.appendRow([
+      "Invoice ID", "Submitted", "Contractor", "Period From", "Period To",
+      "Total Hours", "Total Amount", "Status", "Breakdown", "Details"
+    ]);
+    inv.setFrozenRows(1);
+  }
+
+  // --- Drive folders & 23:15 auto-logout trigger ---
+  var qaFolderUrl = qaFolder_().getUrl();
+  var diaryFolderUrl = diaryFolder_().getUrl();
+  setupAutoLogoutTrigger();
+
+  Logger.log("Dev environment setup complete!");
+  Logger.log("QA Photos folder: " + qaFolderUrl);
+  Logger.log("Diary Photos folder: " + diaryFolderUrl);
+}
+
+/**
+ * 2. Edit the email + password below, select this function in the toolbar,
+ *    and click Run to create/update a user's login password in Users col P.
+ *    (Remember to clear the password string afterwards before saving!)
+ */
+function runSetUserPassword() {
+  var email = "admin@example.com";       // <-- change to user's email in Users col O
+  var newPassword = "ChangeMe123!";      // <-- min 6 chars (min 8 chars for Admin)
+  setUserPassword(email, newPassword);
+}
+
