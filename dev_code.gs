@@ -598,7 +598,7 @@ function diarySheet_(ss) {
     sh = ss.insertSheet("DailyDiary");
     sh.appendRow(["Entry ID", "Date", "Site ID", "Site Name", "Name", "Status", "Notes", "Before Photo IDs", "After Photo IDs", "Updated"]);
     sh.setFrozenRows(1);
-    sh.getRange(2, 2, sh.getMaxRows() - 1, 1).setNumberFormat("@");
+    sh.getRange(2, 2, Math.max(1, sh.getMaxRows() - 1), 1).setNumberFormat("@");
   }
   return sh;
 }
@@ -709,11 +709,15 @@ function handleDiarySave_(ss, data, name) {
     var entryId = String(data.entryId || "").trim();
 
     for (var i = 1; i < rows.length; i++) {
-      if (entryId && String(rows[i][0]).trim() === entryId) {
+      var rDay = rows[i][1] instanceof Date ? Utilities.formatDate(rows[i][1], tz, "yyyy-MM-dd") : String(rows[i][1] || today).slice(0, 10);
+      var matchesId = entryId && String(rows[i][0]).trim() === entryId;
+      var matchesTodaySite = !entryId && String(rows[i][4]).trim() === name && String(rows[i][2]).trim() === siteId && rDay === today;
+      if (matchesId || matchesTodaySite) {
         if (String(rows[i][4]).trim() !== name) return json_({ status: "FAILED", reason: "That diary entry belongs to another user" });
         if (String(rows[i][5]).trim() === "Submitted") return json_({ status: "FAILED", reason: "This diary entry has already been submitted" });
         foundRow = i + 1;
-        entryDate = rows[i][1] instanceof Date ? Utilities.formatDate(rows[i][1], tz, "yyyy-MM-dd") : String(rows[i][1] || today).slice(0, 10);
+        entryId = String(rows[i][0]).trim();
+        entryDate = rDay;
         existingBefore = parseIdList_(rows[i][7]);
         existingAfter = parseIdList_(rows[i][8]);
         break;
@@ -1554,7 +1558,7 @@ function installSheet_(ss) {
     sh = ss.insertSheet("Installations");
     sh.appendRow(["ID", "Site ID", "Product", "Reference", "Phase", "Elevation / Level", "Drawings", "Status", "Length (mm)", "Height (mm)", "Price Override"]);
     sh.setFrozenRows(1);
-    sh.getRange(2, 1, sh.getMaxRows() - 1, 8).setNumberFormat("@");
+    sh.getRange(2, 1, Math.max(1, sh.getMaxRows() - 1), 8).setNumberFormat("@");
   }
   return sh;
 }
