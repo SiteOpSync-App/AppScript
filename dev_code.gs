@@ -1451,4 +1451,488 @@ function qaAdminOp_(ss, d) {
   return fail_("Unknown request");
 }
 
-//
+// ===================== INSTALLATIONS =====================
+function installSheet_(ss) {
+  var sh = ss.getSheetByName("Installations");
+  if (!sh) {
+    sh = ss.insertSheet("Installations");
+    sh.appendRow(["ID", "Site ID", "Product", "Reference", "Phase", "Elevation / Level", "Drawings", "Status", "Length (mm)", "Height (mm)", "Price Override"]);
+    sh.setFrozenRows(1);
+    sh.getRange(2, 1, sh.getMaxRows() - 1, 8).setNumberFormat("@");
+  }
+  return sh;
+}
+
+function allInstalls_(ss) {
+  var out = [];
+  installSheet_(ss).getDataRange().getValues().slice(1).forEach(function (r, i) {
+    if (!String(r[0]).trim()) return;
+    out.push({ row: i + 2, id: String(r[0]).trim(), siteId: String(r[1]).trim(), product: String(r[2]).trim(),
+               ref: String(r[3]).trim(), phase: String(r[4]).trim(), level: String(r[5]).trim(), drawings: String(r[6]).trim(),
+               active: String(r[7] || "").trim().toLowerCase() !== "inactive",
+               lenMm: Number(r[8]) || 0, hgtMm: Number(r[9]) || 0, override: Number(r[10]) || 0 });
+  });
+  return out;
+}
+
+function activeInstalls_(ss, siteId) {
+  return allInstalls_(ss).filter(function (i) { return i.active && i.siteId === siteId && QA_REPORTS.indexOf(i.product) >= 0; })
+    .map(function (i) { return { id: i.id, product: i.product, ref: i.ref, phase: i.phase, level: i.level, drawings: i.drawings }; });
+}
+
+function installAdminOp_(ss, d) {
+  var sh = installSheet_(ss);
+
+  if (d.op === "iList") {
+    var setups = {}, done = doneStages_(ss), out = [];
+    allInstalls_(ss).forEach(function (inst) {
+      if (!(inst.siteId in setups)) setups[inst.siteId] = siteSetup_(ss, inst.siteId);
+      var calc = calcInstall_(inst, setups[inst.siteId]);
+      out.push({ row: inst.row, area: calc.area, price: calc.price, done: done[inst.id] || [],
+                 v: [inst.id, inst.siteId, inst.product, inst.ref, inst.phase, inst.level, inst.drawings, inst.active ? "Active" : "Inactive",
+                     inst.lenMm || "", inst.hgtMm || "", inst.override || ""] });
+    });
+    return { status: "SUCCESS", rows: out };
+  }
+
+  if (d.op === "iSave") {
+    var siteId = String(d.siteId || "").trim();
+    var siteOk = ss.getSheetByName("Sites").getDataRange().getValues().slice(1).some(function (r) { return String(r[0]).trim() === siteId; });
+    if (!siteOk) return fail_("Choose a project");
+    var product = String(d.product || "");
+    if (QA_REPORTS.indexOf(product) < 0) return fail_("Choose a product");
+    var ref = String(d.ref || "").trim(), phase = String(d.phase || "").trim(), level = String(d.level || "").trim(), drawings = String(d.drawings || "").trim();
+    if (!ref) return fail_("Reference is required");
+    if (ref.length > 80 || phase.length > 40 || level.length > 60 || drawings.length > 200) return fail_("One of the details is too long");
+    var num = function (x) { return String(x === undefined || x === null ? "" : x).trim() === "" ? 0 : Number(x); };
+    var lenMm = num(d.lenMm), hgtMm = num(d.hgtMm), override = num(d.override);
+    if (!isFinite(lenMm) || !isFinite(hgtMm) || lenMm < 0 || hgtMm < 0 || lenMm > 30000 || hgtMm > 30000) return fail_("Length and height must be in millimetres, up to 30000");
+    if (!isFinite(override) || override < 0 || override > 10000000) return fail_("Price override must be a number");
+    var vals = [null, siteId, product, safe_(ref), safe_(phase), safe_(level), safe_(drawings), d.status === "Inactive" ? "Inactive" : "Active",
+                lenMm || "", hgtMm || "", override || ""];
+    if (d.row) {
+      if (d.row < 2 || String(sh.getRange(d.row, 1).getValue()).trim() !== String(d.key)) return fail_("Installation has changed, refresh and try again");
+      vals[0] = String(d.key);
+    } else {
+      vals[0] = "inst-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    }
+    var row = d.row || sh.getLastRow() + 1;
+    sh.getRange(row, 1, 1, 8).setNumberFormat("@");
+    sh.getRange(row, 9, 1, 3).setNumberFormat("0.##");
+    sh.getRange(row, 1, 1, 11).setValues([vals]);
+    return { status: "SUCCESS" };
+  }
+
+  if (d.op === "iDelete") {
+    if (!d.row || d.row < 2 || String(sh.getRange(d.row, 1).getValue()).trim() !== String(d.key)) return fail_("Installation has changed, refresh and try again");
+    sh.deleteRow(d.row);
+    return { status: "SUCCESS" };
+  }
+
+  return fail_("Unknown request");
+}
+
+function qaRowV_(r, tz) {
+  var ts = r[0] instanceof Date ? Utilities.formatDate(r[0], tz, "yyyy-MM-dd HH:mm") : String(r[0]);
+  var n = (String(r[6]).match(/\/d\/[\w-]+/g) || []).length;
+  try { JSON.parse(String(r[7] || "[]")).forEach(function (a) { n += (a || []).length; }); } catch (err) {}
+  var v = [ts, String(r[1]), String(r[2]), String(r[3]), String(r[4]), String(r[5]), n];
+  for (var k = 8; k <= 19; k++) v.push(String(r[k] === undefined ? "" : r[k]));
+  return v;
+}
+
+// ===================== PAYMENT STAGES & PRICING =====================
+function stagesSheet_(ss) {
+  var sh = ss.getSheetByName("InstallStages");
+  if (!sh) {
+    sh = ss.insertSheet("InstallStages");
+    sh.appendRow(["Install ID", "Stage ID", "Completed", "By"]);
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function doneStages_(ss) {
+  var map = {}, sh = stagesSheet_(ss);
+  if (sh.getLastRow() < 2) return map;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues().forEach(function (r) {
+    var i = String(r[0]).trim(), s = String(r[1]).trim();
+    if (!i || !s) return;
+    if (!map[i]) map[i] = [];
+    if (map[i].indexOf(s) < 0) map[i].push(s);
+  });
+  return map;
+}
+
+function siteSetup_(ss, siteId) {
+  var rows = ss.getSheetByName("Sites").getDataRange().getValues().slice(1);
+  for (var i = 0; i < rows.length; i++) {
+    if (String(rows[i][0]).trim() !== siteId) continue;
+    try {
+      var s = JSON.parse(String(rows[i][10] || ""));
+      if (s && Array.isArray(s.stages) && s.stages.length) return { stages: s.stages, rates: s.rates || {}, row: i + 2 };
+    } catch (err) {}
+    return null;
+  }
+  return null;
+}
+
+function calcInstall_(inst, setup) {
+  var area = inst.lenMm > 0 && inst.hgtMm > 0 ? inst.lenMm * inst.hgtMm / 1e6 : 0;
+  var price = inst.override > 0 ? inst.override : (setup && area ? area * (Number(setup.rates[inst.product]) || 0) : 0);
+  return { area: Math.round(area * 10000) / 10000, price: Math.round(price * 100) / 100 };
+}
+
+function progressGate_(ss, installId) {
+  var inst = allInstalls_(ss).filter(function (i) { return i.id === installId; })[0];
+  if (!inst) return "Choose a listed installation";
+  var setup = siteSetup_(ss, inst.siteId);
+  if (!setup) return "Progress tracking isn't set up for this project";
+  var done = doneStages_(ss)[inst.id] || [];
+  var missing = setup.stages.filter(function (s) { return done.indexOf(s.id) < 0; });
+  return missing.length ? "All stages must be ticked before the QA inspection" : "";
+}
+
+function progressList_(ss, siteId) {
+  var site = activeSites_(ss).filter(function (s) { return s.id === siteId; })[0];
+  if (!site) return { status: "FAILED", reason: "Please choose a valid, active project" };
+  var setup = siteSetup_(ss, siteId);
+  if (!setup) return { status: "SUCCESS", hasSetup: false, stages: [], installs: [] };
+  var done = doneStages_(ss), qa = {}, tz = Session.getScriptTimeZone();
+  var qsh = ss.getSheetByName("QAReports");
+  if (qsh && qsh.getLastRow() >= 2) {
+    var last = qsh.getLastRow(), st = Math.max(2, last - 1999);
+    qsh.getRange(st, 1, last - st + 1, 20).getValues().forEach(function (r) {
+      var id = String(r[19] || "").trim();
+      if (id && String(r[2]).trim() === siteId) {
+        qa[id] = { overall: String(r[4]), ts: r[0] instanceof Date ? Utilities.formatDate(r[0], tz, "yyyy-MM-dd") : String(r[0]).slice(0, 10) };
+      }
+    });
+  }
+  var installs = allInstalls_(ss).filter(function (i) { return i.active && i.siteId === siteId && QA_REPORTS.indexOf(i.product) >= 0; })
+    .map(function (i) { return { id: i.id, product: i.product, ref: i.ref, phase: i.phase, level: i.level, drawings: i.drawings, done: done[i.id] || [], qa: qa[i.id] || null }; });
+  return { status: "SUCCESS", hasSetup: true, stages: setup.stages.map(function (s) { return { id: s.id, name: s.name }; }), installs: installs };
+}
+
+function stageSetCore_(ss, installId, stageId, done, who) {
+  var inst = allInstalls_(ss).filter(function (i) { return i.id === installId; })[0];
+  if (!inst || !inst.active) return fail_("That installation isn't available");
+  var setup = siteSetup_(ss, inst.siteId);
+  if (!setup) return fail_("Progress tracking isn't set up for this project");
+  if (!setup.stages.some(function (s) { return s.id === stageId; })) return fail_("That stage no longer exists");
+  var sh = stagesSheet_(ss), found = [];
+  var vals = sh.getLastRow() > 1 ? sh.getRange(2, 1, sh.getLastRow() - 1, 2).getValues() : [];
+  vals.forEach(function (r, i) { if (String(r[0]).trim() === installId && String(r[1]).trim() === stageId) found.push(i + 2); });
+  if (!done && found.length) {
+    var appNo = {};
+    allApps_(ss).forEach(function (a) { appNo[a.id] = a.no; });
+    var hit = allAppLines_(ss).filter(function (l) { return l.installId === installId && l.stageId === stageId && l.agreed !== "No"; })[0];
+    if (hit) return fail_("This stage is on Application " + (appNo[hit.appId] || "?") + " (" + (hit.agreed === "Yes" ? "agreed" : "awaiting a response") + "), so it can't be unticked");
+  }
+  if (done && !found.length) sh.appendRow([installId, stageId, new Date(), who]);
+  if (!done) found.reverse().forEach(function (r) { sh.deleteRow(r); });
+  return { status: "SUCCESS", done: doneStages_(ss)[installId] || [] };
+}
+
+function handleStageSet_(ss, data, name) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    return json_(stageSetCore_(ss, String(data.installId || "").trim(), String(data.stageId || "").trim(), data.done === true, name));
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function paySave_(ss, d) {
+  var siteId = String(d.siteId || "").trim();
+  var sh = ss.getSheetByName("Sites"), rows = sh.getDataRange().getValues(), row = 0;
+  for (var i = 1; i < rows.length; i++) { if (String(rows[i][0]).trim() === siteId) row = i + 1; }
+  if (!row) return fail_("Project not found");
+
+  var stages = [], total = 0, seen = {};
+  (Array.isArray(d.stages) ? d.stages : []).slice(0, 8).forEach(function (s) {
+    var name = String(s.name || "").trim().slice(0, 40), pct = Math.round(Number(s.pct) * 100) / 100;
+    if (!name) return;
+    if (!isFinite(pct) || pct <= 0 || pct > 100) { stages = null; return; }
+    if (stages === null) return;
+    var sid = /^[\w-]{3,30}$/.test(String(s.id || "")) && !seen[s.id] ? String(s.id) : "st-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    seen[sid] = true;
+    stages.push({ id: sid, name: safe_(name), pct: pct });
+    total += pct;
+  });
+  if (stages === null) return fail_("Each stage needs a name and a percentage between 0 and 100");
+
+  var value = "";
+  if (stages.length) {
+    if (Math.abs(total - 100) > 0.005) return fail_("The stage percentages must total 100 (they total " + Math.round(total * 100) / 100 + ")");
+    var rates = {};
+    for (var k = 0; k < QA_REPORTS.length; k++) {
+      var rt = String((d.rates || {})[QA_REPORTS[k]] === undefined ? "" : d.rates[QA_REPORTS[k]]).trim();
+      var rn = rt === "" ? 0 : Number(rt);
+      if (!isFinite(rn) || rn < 0 || rn > 100000) return fail_("Rates must be numbers (pounds per square metre)");
+      rates[QA_REPORTS[k]] = rn;
+    }
+    value = JSON.stringify({ stages: stages, rates: rates });
+  }
+  if (sh.getRange(1, 11).getValue() === "") sh.getRange(1, 11).setValue("Payment Setup");
+  sh.getRange(row, 11).setNumberFormat("@").setValue(value);
+  return { status: "SUCCESS" };
+}
+
+// ===================== APPLICATIONS FOR PAYMENT =====================
+function appSheets_(ss) {
+  var a = ss.getSheetByName("Applications");
+  if (!a) {
+    a = ss.insertSheet("Applications");
+    a.appendRow(["App ID", "Site ID", "No", "Created", "By", "Status", "Responded", "Notes"]);
+    a.setFrozenRows(1);
+  }
+  var l = ss.getSheetByName("ApplicationLines");
+  if (!l) {
+    l = ss.insertSheet("ApplicationLines");
+    l.appendRow(["Line ID", "App ID", "Install ID", "Stage ID", "Installation", "Product", "Stage", "Percent", "Amount", "Carried", "Agreed", "Invoice ID"]);
+    l.setFrozenRows(1);
+  }
+  return { apps: a, lines: l };
+}
+
+function allAppLines_(ss) {
+  var sh = appSheets_(ss).lines, out = [];
+  if (sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 12).getValues().forEach(function (r, i) {
+    if (!String(r[0]).trim()) return;
+    out.push({ row: i + 2, id: String(r[0]).trim(), appId: String(r[1]).trim(), installId: String(r[2]).trim(), stageId: String(r[3]).trim(),
+               ref: String(r[4]), product: String(r[5]), stage: String(r[6]), pct: Number(r[7]) || 0, amount: Number(r[8]) || 0,
+               carried: String(r[9]) === "Yes", agreed: String(r[10] || "").trim(), invoiceId: String(r[11] || "").trim() });
+  });
+  return out;
+}
+
+function allApps_(ss) {
+  var sh = appSheets_(ss).apps, out = [], tz = Session.getScriptTimeZone();
+  if (sh.getLastRow() < 2) return out;
+  var fd = function (x) { return x instanceof Date ? Utilities.formatDate(x, tz, "yyyy-MM-dd HH:mm") : String(x || ""); };
+  sh.getRange(2, 1, sh.getLastRow() - 1, 8).getValues().forEach(function (r, i) {
+    if (!String(r[0]).trim()) return;
+    out.push({ row: i + 2, id: String(r[0]).trim(), siteId: String(r[1]).trim(), no: Number(r[2]) || 0, created: fd(r[3]), by: String(r[4] || ""),
+               status: String(r[5] || "") || "Awaiting response", responded: fd(r[6]), notes: String(r[7] || "") });
+  });
+  return out;
+}
+
+function stageAmounts_(price, stages) {
+  var total = Math.round(price * 100), left = total;
+  return stages.map(function (s, i) {
+    var c = i === stages.length - 1 ? left : Math.round(total * s.pct / 100);
+    left -= c;
+    return c / 100;
+  });
+}
+
+function eligibleLines_(ss, siteId) {
+  var setup = siteSetup_(ss, siteId);
+  if (!setup) return null;
+  var done = doneStages_(ss), claim = {}, out = [], skipped = [];
+  allAppLines_(ss).forEach(function (l) { claim[l.installId + "|" + l.stageId] = l; });
+  allInstalls_(ss).filter(function (i) { return i.siteId === siteId && i.active; }).forEach(function (inst) {
+    var amounts = stageAmounts_(calcInstall_(inst, setup).price, setup.stages);
+    setup.stages.forEach(function (st, k) {
+      if ((done[inst.id] || []).indexOf(st.id) < 0) return;
+      var prev = claim[inst.id + "|" + st.id];
+      if (prev && prev.agreed !== "No") return;
+      if (!(amounts[k] > 0)) { skipped.push(inst.ref + " - " + st.name); return; }
+      out.push({ installId: inst.id, stageId: st.id, ref: inst.ref, product: inst.product, stage: st.name, pct: st.pct, amount: amounts[k], carried: !!prev });
+    });
+  });
+  return { lines: out, skipped: skipped };
+}
+
+function appAdminOp_(ss, d, admin) {
+  if (d.op === "appList") {
+    var siteId = String(d.siteId || "").trim();
+    var setup = siteSetup_(ss, siteId);
+    var lines = allAppLines_(ss);
+    var apps = allApps_(ss).filter(function (a) { return a.siteId === siteId; }).sort(function (a, b) { return a.no - b.no; })
+      .map(function (a) {
+        a.lines = lines.filter(function (l) { return l.appId === a.id; });
+        return a;
+      });
+    var next = { count: 0, total: 0, carried: 0, skipped: [] }, contract = 0;
+    if (setup) {
+      var el = eligibleLines_(ss, siteId);
+      el.lines.forEach(function (l) { next.count++; next.total += l.amount; if (l.carried) next.carried++; });
+      next.total = Math.round(next.total * 100) / 100;
+      next.skipped = el.skipped;
+      allInstalls_(ss).filter(function (i) { return i.siteId === siteId && i.active; }).forEach(function (i) { contract += calcInstall_(i, setup).price; });
+    }
+    return { status: "SUCCESS", hasSetup: !!setup, contract: Math.round(contract * 100) / 100, apps: apps, next: next,
+             invoices: allProjInvoices_(ss).filter(function (iv) { return iv.siteId === siteId; }) };
+  }
+
+  if (d.op === "appGenerate") {
+    var site = String(d.siteId || "").trim();
+    var elig = eligibleLines_(ss, site);
+    if (!elig) return fail_("Progress tracking isn't set up for this project");
+    if (!elig.lines.length) {
+      return fail_(elig.skipped.length
+        ? "Nothing can be applied for yet: " + elig.skipped.length + " ticked stage(s) have no price. Add a size and a rate (or a price override) first."
+        : "Nothing new to apply for: no ticked stages are waiting.");
+    }
+    var no = 0;
+    allApps_(ss).forEach(function (a) { if (a.siteId === site && a.no > no) no = a.no; });
+    no++;
+    var id = "app-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    var sh = appSheets_(ss);
+    sh.apps.appendRow([id, site, no, new Date(), admin, "Awaiting response", "", ""]);
+    var rows = elig.lines.map(function (l, i) {
+      return ["ln-" + id.slice(4) + "-" + i, id, l.installId, l.stageId, safe_(l.ref), l.product, safe_(l.stage), l.pct, l.amount, l.carried ? "Yes" : "No", "", ""];
+    });
+    sh.lines.getRange(sh.lines.getLastRow() + 1, 1, rows.length, 12).setValues(rows);
+    return { status: "SUCCESS", appId: id, no: no, count: rows.length, skipped: elig.skipped };
+  }
+
+  var r2 = function (x) { return Math.round(x * 100) / 100; };
+
+  if (d.op === "invCreate") {
+    var iapp = allApps_(ss).filter(function (a) { return a.id === String(d.appId || "").trim(); })[0];
+    if (!iapp) return fail_("Application not found, refresh and try again");
+    if (iapp.status !== "Responded") return fail_("Record the main contractor's response first");
+    var ilines = allAppLines_(ss).filter(function (l) { return l.appId === iapp.id; });
+    if (ilines.some(function (l) { return l.invoiceId; })) return fail_("An invoice has already been raised from this application");
+    var agreedL = ilines.filter(function (l) { return l.agreed === "Yes"; });
+    if (!agreedL.length) return fail_("No lines were agreed on this application");
+    var pct = function (x) { var t = String(x === undefined || x === null ? "" : x).trim(), n = t === "" ? 0 : Number(t); return isFinite(n) && n >= 0 && n <= 100 ? n : NaN; };
+    var vatPct = pct(d.vat), cisPct = pct(d.cis), retPct = pct(d.retention), reverse = d.reverse === true;
+    if (isNaN(vatPct) || isNaN(cisPct) || isNaN(retPct)) return fail_("VAT, retention and CIS must be percentages between 0 and 100");
+    if (reverse) vatPct = 0;
+    var net = r2(agreedL.reduce(function (t, l) { return t + l.amount; }, 0));
+    var ret = r2(net * retPct / 100), taxable = r2(net - ret), vat = reverse ? 0 : r2(taxable * vatPct / 100), cis = r2(taxable * cisPct / 100), total = r2(taxable + vat - cis);
+    var maxN = 0;
+    allProjInvoices_(ss).forEach(function (iv) { var m = iv.id.match(/(\d+)$/); if (m && Number(m[1]) > maxN) maxN = Number(m[1]); });
+    var invId = INVOICE_PREFIX + String(maxN + 1).padStart(4, "0");
+    var snap = agreedL.map(function (l) { return { product: l.product, ref: l.ref, stage: l.stage, pct: l.pct, amount: l.amount }; });
+    projInvSheet_(ss).appendRow([invId, iapp.siteId, iapp.id, new Date(), admin, net, retPct, ret, vatPct, vat, cisPct, cis, total, reverse ? "Yes" : "No",
+                                 safe_(String(d.notes || "").trim().slice(0, 500)), "Issued", JSON.stringify(snap)]);
+    var lsh = appSheets_(ss).lines;
+    agreedL.forEach(function (l) { lsh.getRange(l.row, 12).setValue(invId); });
+    return { status: "SUCCESS", invoiceId: invId };
+  }
+
+  if (d.op === "invCancel") {
+    var inv = allProjInvoices_(ss).filter(function (iv) { return iv.id === String(d.invoiceId || "").trim(); })[0];
+    if (!inv) return fail_("Invoice not found, refresh and try again");
+    if (inv.status === "Cancelled") return fail_("That invoice is already cancelled");
+    projInvSheet_(ss).getRange(inv.row, 16).setValue("Cancelled");
+    var csh = appSheets_(ss).lines;
+    allAppLines_(ss).forEach(function (l) { if (l.invoiceId === inv.id) csh.getRange(l.row, 12).setValue(""); });
+    return { status: "SUCCESS" };
+  }
+
+  var app = allApps_(ss).filter(function (a) { return a.id === String(d.appId || "").trim(); })[0];
+  if (!app) return fail_("Application not found, refresh and try again");
+  var mine = allAppLines_(ss).filter(function (l) { return l.appId === app.id; });
+  if (mine.some(function (l) { return l.invoiceId; })) return fail_("An invoice has already been raised from this application");
+  var shs = appSheets_(ss);
+
+  if (d.op === "appRespond") {
+    var agreed = {};
+    (Array.isArray(d.agreed) ? d.agreed : []).forEach(function (x) { agreed[String(x)] = true; });
+    mine.forEach(function (l) { shs.lines.getRange(l.row, 11).setValue(agreed[l.id] ? "Yes" : "No"); });
+    shs.apps.getRange(app.row, 6, 1, 3).setValues([["Responded", new Date(), safe_(String(d.notes || "").trim().slice(0, 500))]]);
+    return { status: "SUCCESS" };
+  }
+
+  if (d.op === "appDelete") {
+    if (String(d.key) !== app.id) return fail_("Application has changed, refresh and try again");
+    mine.map(function (l) { return l.row; }).sort(function (a, b) { return b - a; }).forEach(function (r) { shs.lines.deleteRow(r); });
+    shs.apps.deleteRow(app.row);
+    return { status: "SUCCESS" };
+  }
+
+  return fail_("Unknown request");
+}
+
+// ===================== PROJECT INVOICES =====================
+var INVOICE_PREFIX = "IGL-";
+
+function projInvSheet_(ss) {
+  var sh = ss.getSheetByName("ProjectInvoices");
+  if (!sh) {
+    sh = ss.insertSheet("ProjectInvoices");
+    sh.appendRow(["Invoice No", "Site ID", "App ID", "Date", "By", "Net", "Retention %", "Retention", "VAT %", "VAT", "CIS %", "CIS", "Total Due", "Reverse Charge", "Notes", "Status", "Lines"]);
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function allProjInvoices_(ss) {
+  var sh = projInvSheet_(ss), out = [], tz = Session.getScriptTimeZone();
+  if (sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 17).getValues().forEach(function (r, i) {
+    if (!String(r[0]).trim()) return;
+    var lines = [];
+    try { lines = JSON.parse(String(r[16] || "[]")); } catch (err) {}
+    out.push({ row: i + 2, id: String(r[0]).trim(), siteId: String(r[1]).trim(), appId: String(r[2]).trim(),
+               date: r[3] instanceof Date ? Utilities.formatDate(r[3], tz, "yyyy-MM-dd") : String(r[3]), by: String(r[4] || ""),
+               net: Number(r[5]) || 0, retPct: Number(r[6]) || 0, ret: Number(r[7]) || 0, vatPct: Number(r[8]) || 0, vat: Number(r[9]) || 0,
+               cisPct: Number(r[10]) || 0, cis: Number(r[11]) || 0, total: Number(r[12]) || 0, reverse: String(r[13]) === "Yes",
+               notes: String(r[14] || ""), status: String(r[15] || "") || "Issued", lines: lines });
+  });
+  return out;
+}
+
+// ===================== FEATURE SWITCHES =====================
+var FEATURE_KEYS = ["attendance", "qa", "progress", "applications", "hours", "qr", "diary"];
+
+var FEATURE_BY_TYPE = { log: "attendance", hours: "hours", invoice: "hours", myInvoices: "hours", myDetails: "hours", saveDetails: "hours",
+                        qa: "qa", qaQuestions: "qa", qaInstalls: "qa", progressList: "progress", stageSet: "progress",
+                        diaryToday: "diary", diaryPhotos: "diary", diarySave: "diary", diaryDiscard: "diary" };
+
+var FEATURE_BY_OP = { logs: "attendance", attention: "attendance", addShift: "attendance", editLog: "attendance", deleteLog: "attendance",
+                      invList: "hours", delInvoice: "hours",
+                      qaList: "qa", qaPhotos: "qa", delQa: "qa", delQaPhotos: "qa", qList: "qa", qSave: "qa", qDelete: "qa", qMove: "qa", projectOverview: "qa",
+                      iList: "progress", iSave: "progress", iDelete: "progress", paySave: "progress", stageSet: "progress",
+                      appList: "applications", appGenerate: "applications", appRespond: "applications", appDelete: "applications", invCreate: "applications", invCancel: "applications" };
+
+function features_(ss) {
+  var cache = CacheService.getScriptCache(), raw = null, hit = cache.get("features");
+  if (hit) { try { raw = JSON.parse(hit); } catch (err) {} }
+  if (!raw) {
+    var p = PropertiesService.getScriptProperties();
+    var url = p.getProperty("REGISTRY_URL"), id = p.getProperty("CLIENT_ID"), key = p.getProperty("CLIENT_KEY");
+    if (url && id && key) {
+      try {
+        var res = UrlFetchApp.fetch(url.replace(/\/+$/, "") + "/api/features?client=" + encodeURIComponent(id), { headers: { "X-Client-Key": key }, muteHttpExceptions: true });
+        if (res.getResponseCode() === 200) raw = JSON.parse(res.getContentText()).features || null;
+      } catch (err) {}
+      if (raw) cache.put("features_last", JSON.stringify(raw), 21600);
+      else {
+        var last = cache.get("features_last");
+        if (last) { try { raw = JSON.parse(last); } catch (err) {} }
+      }
+    }
+    if (!raw) raw = featuresFromSheet_(ss);
+    cache.put("features", JSON.stringify(raw), 300);
+  }
+  var f = {};
+  FEATURE_KEYS.forEach(function (k) { f[k] = !(raw && (raw[k] === false || String(raw[k]).toLowerCase() === "off")); });
+  if (!f.progress) f.applications = false;
+  return f;
+}
+
+function featuresFromSheet_(ss) {
+  var sh = ss.getSheetByName("Settings");
+  if (!sh) {
+    sh = ss.insertSheet("Settings");
+    sh.appendRow(["Feature", "On", "Notes"]);
+    FEATURE_KEYS.forEach(function (k) { sh.appendRow([k, "On"]); });
+    sh.setFrozenRows(1);
+  }
+  var out = {};
+  sh.getDataRange().getValues().slice(1).forEach(function (r) {
+    var k = String(r[0]).trim();
+    if (k) out[k] = String(r[1]).trim().toLowerCase() !== "off";
+  });
+  return out;
+}
