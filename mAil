@@ -1,0 +1,9 @@
+function testMailApp() {
+  Logger.log("Remaining daily quota: " + MailApp.getRemainingDailyQuota());
+  MailApp.sendEmail({
+    to: "your-email@example.com",
+    subject: "SiteOpSync MailApp Test",
+    body: "Test email from Google Apps Script."
+  });
+  Logger.log("Sent test email successfully.");
+}
