@@ -1,5 +1,5 @@
 // Tabs used (row 1 = headers):
-//  Users:    A Name | B LegacyPIN | C Status ("Active") | D Role | E-L invoice details | M Invoicing | N Invoice History | O Email | P PasswordHash (salt:hex)
+//  Users:    A Name | B LegacyPIN | C Status ("Active") | D Role | E-L invoice details | M Invoicing | N Invoice History | J Email | O PasswordHash (salt:hex)
 //  Sites:    A SiteID | B SiteName | C Latitude | D Longitude | E RadiusMetres (blank = default) | F Status ("Active" or "Inactive") | G Main Contractor | H Project Number | I Address / Postcode | J Installer | K Payment Setup (JSON: stages, rates per m2)
 //  AuditLog: A Timestamp | B Name | C Action | D Site ID | E Site Name | F Status | G Reason | H Dist | I Google Maps Link
 //            | J Check-Out Time | K Check-Out Dist | L Check-Out Map | M User Comments | N Admin Comments | O Check-In Method ("QR" / "Dropdown" / "Admin")
@@ -22,7 +22,7 @@ var SESSION_TTL_SEC = 43200;      // 12 hours
 
 var foundRow_ = 0;                // Users sheet row of the authenticated user
 var foundRole_ = "Contractor";    // set by authSession_ (Users column D)
-var foundEmail_ = "";             // set by authSession_ (Users column O)
+var foundEmail_ = "";             // set by authSession_ (Users column J)
 
 function doPost(e) {
   try {
@@ -212,7 +212,7 @@ function constantTimeEq_(a, b) {
   return diff === 0;
 }
 
-// Run once from the Apps Script editor to set or reset a user's password in Users col P
+// Sets or resets a user's password hash in Users col O (index 14) matching email in Users col J (index 9)
 function setUserPassword(email, plainPassword) {
   var target = String(email || "").trim().toLowerCase();
   if (!target || !plainPassword || String(plainPassword).length < 6) {
@@ -220,15 +220,15 @@ function setUserPassword(email, plainPassword) {
   }
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sh = ss.getSheetByName("Users");
-  if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15).setValue("Email");
-  if (sh.getRange(1, 16).getValue() === "") sh.getRange(1, 16).setValue("Password Hash");
+  if (sh.getRange(1, 10).getValue() === "") sh.getRange(1, 10).setValue("Email");
+  if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15).setValue("Password Hash");
   var rows = sh.getDataRange().getValues();
   for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][14] || "").trim().toLowerCase() === target) {
+    if (String(rows[i][9] || "").trim().toLowerCase() === target) {
       var salt = Utilities.getUuid().replace(/-/g, "").slice(0, 16);
       var stored = salt + ":" + hashWithSalt_(salt, plainPassword);
-      sh.getRange(i + 1, 15).setNumberFormat("@").setValue(target);
-      sh.getRange(i + 1, 16).setNumberFormat("@").setValue(stored);
+      sh.getRange(i + 1, 10).setNumberFormat("@").setValue(target);
+      sh.getRange(i + 1, 15).setNumberFormat("@").setValue(stored);
       Logger.log("Updated password hash for " + target);
       return;
     }
@@ -247,11 +247,11 @@ function normalizeRole_(rawRole) {
 function verifyCredentials_(ss, email, password) {
   var rows = ss.getSheetByName("Users").getDataRange().getValues();
   for (var i = 1; i < rows.length; i++) {
-    var rowEmail = String(rows[i][14] || "").trim().toLowerCase();
+    var rowEmail = String(rows[i][9] || "").trim().toLowerCase();
     var active = String(rows[i][2] || "").trim().toLowerCase() === "active";
     if (!rowEmail || rowEmail !== email || !active) continue;
 
-    var storedHash = String(rows[i][15] || "").trim();
+    var storedHash = String(rows[i][14] || "").trim();
     var parts = storedHash.split(":");
     if (parts.length !== 2 || !parts[0] || !parts[1]) continue;
 
@@ -279,7 +279,7 @@ function validateSession_(ss, token) {
   var targetEmail = String(sess.email).trim().toLowerCase();
   var rows = ss.getSheetByName("Users").getDataRange().getValues();
   for (var i = 1; i < rows.length; i++) {
-    var rowEmail = String(rows[i][14] || "").trim().toLowerCase();
+    var rowEmail = String(rows[i][9] || "").trim().toLowerCase();
     var active = String(rows[i][2] || "").trim().toLowerCase() === "active";
     if (rowEmail === targetEmail && active) {
       return {
@@ -760,11 +760,11 @@ function adminDispatch_(ss, d, admin) {
         return { row: i + 2, v: a };
       }).filter(function (x) { return x.v[0] !== ""; });
     };
-    return { status: "SUCCESS", Users: read("Users", 15), Sites: read("Sites", 11), features: features_(ss) };
+    return { status: "SUCCESS", Users: read("Users", 14), Sites: read("Sites", 11), features: features_(ss) };
   }
 
   if (d.op === "save" || d.op === "delete") {
-    var tab = d.tab, ncols = tab === "Users" ? 15 : tab === "Sites" ? 11 : 0;
+    var tab = d.tab, ncols = tab === "Users" ? 14 : tab === "Sites" ? 11 : 0;
     if (!ncols) return fail_("Unknown tab");
     var sh = ss.getSheetByName(tab);
 
@@ -785,7 +785,7 @@ function adminDispatch_(ss, d, admin) {
     if (tab === "Users") {
       v[12] = v[12] === "Off" ? "Off" : "On";
       v[13] = v[13] === "Off" ? "Off" : "On";
-      v[14] = v[14].toLowerCase();
+      v[9] = v[9].toLowerCase();
     }
     var err = validate_(sh, tab, v, d.row || 0);
     if (err) return fail_(err);
@@ -796,12 +796,11 @@ function adminDispatch_(ss, d, admin) {
     if (tab === "Users") {
       sh.getRange(row, 2).setNumberFormat("@");
       sh.getRange(row, 5, 1, 8).setNumberFormat("@");
-      sh.getRange(row, 15).setNumberFormat("@");
       if (sh.getRange(1, 5).getValue() === "") {
         sh.getRange(1, 5, 1, 8).setValues([["Business Name", "Address", "Company Reg No", "VAT No", "UTR (CIS)", "Email", "Phone", "Payment Details"]]);
       }
       if (sh.getRange(1, 13).getValue() === "") sh.getRange(1, 13, 1, 2).setValues([["Invoicing", "Invoice History"]]);
-      if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15, 1, 2).setValues([["Email", "Password Hash"]]);
+      if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15).setValue("Password Hash");
     }
     if (tab === "Sites" && sh.getRange(1, 7).getValue() === "") sh.getRange(1, 7, 1, 5).setValues([["Main Contractor", "Project Number", "Address / Postcode", "Installer", "Payment Setup"]]);
     sh.getRange(row, 1, 1, ncols).setValues([v]);
@@ -1010,10 +1009,6 @@ function validate_(sh, tab, v, row) {
       if (String(v[k] || "").length > (k === 5 || k === 11 ? 300 : 80)) return "One of the details is too long";
     }
     if (v[9] && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v[9])) return "That email address doesn't look right";
-    if (!v[14] || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v[14])) return "Login email is required and must be valid";
-    for (var i = 1; i < existing.length; i++) {
-      if (i + 1 !== row && String(existing[i][14] || "").trim().toLowerCase() === v[14].toLowerCase()) return "That login email is already used";
-    }
   } else {
     var lat = Number(v[2]), lng = Number(v[3]);
     if (v[2] === "" || v[3] === "" || !isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return "Latitude and longitude must be valid numbers";
@@ -1942,86 +1937,66 @@ function featuresFromSheet_(ss) {
   return out;
 }
 
-// ===================== DEV SETUP & MIGRATION HELPERS =====================
-
-/**
- * 1. Run this ONCE from the Apps Script toolbar to create any missing tabs,
- *    add all expected row-1 headers (including Users O/P & AuditLog O/P),
- *    set plain-text formatting, and create the Drive folders & auto-logout trigger.
- */
+// ===================== DEV SETUP & PASSWORD HELPERS =====================
 function setupDevEnvironment() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
 
-  // --- Users tab ---
   var users = ss.getSheetByName("Users");
+  var uHeaders = [
+    "Name", "LegacyPIN", "Status", "Role",
+    "Business Name", "Address", "Company Reg No", "VAT No", "UTR (CIS)", "Email", "Phone", "Payment Details",
+    "Invoicing", "Invoice History", "Password Hash"
+  ];
   if (!users) {
     users = ss.insertSheet("Users");
-    users.appendRow([
-      "Name", "LegacyPIN", "Status", "Role",
-      "Business Name", "Address", "Company Reg No", "VAT No", "UTR (CIS)", "Invoice Email", "Phone", "Payment Details",
-      "Invoicing", "Invoice History", "Email", "Password Hash"
-    ]);
-    users.setFrozenRows(1);
+    users.appendRow(uHeaders);
   } else {
-    var uHeaders = [
-      "Name", "LegacyPIN", "Status", "Role",
-      "Business Name", "Address", "Company Reg No", "VAT No", "UTR (CIS)", "Invoice Email", "Phone", "Payment Details",
-      "Invoicing", "Invoice History", "Email", "Password Hash"
-    ];
     for (var u = 0; u < uHeaders.length; u++) {
       if (users.getRange(1, u + 1).getValue() === "") {
         users.getRange(1, u + 1).setValue(uHeaders[u]);
       }
     }
-    users.setFrozenRows(1);
   }
+  users.setFrozenRows(1);
   users.getRange(2, 2, Math.max(1, users.getMaxRows() - 1), 1).setNumberFormat("@");
   users.getRange(2, 5, Math.max(1, users.getMaxRows() - 1), 8).setNumberFormat("@");
-  users.getRange(2, 15, Math.max(1, users.getMaxRows() - 1), 2).setNumberFormat("@");
+  users.getRange(2, 15, Math.max(1, users.getMaxRows() - 1), 1).setNumberFormat("@");
 
-  // --- Sites tab ---
   var sites = ss.getSheetByName("Sites");
+  var sHeaders = [
+    "SiteID", "SiteName", "Latitude", "Longitude", "RadiusMetres", "Status",
+    "Main Contractor", "Project Number", "Address / Postcode", "Installer", "Payment Setup"
+  ];
   if (!sites) {
     sites = ss.insertSheet("Sites");
-    sites.appendRow([
-      "SiteID", "SiteName", "Latitude", "Longitude", "RadiusMetres", "Status",
-      "Main Contractor", "Project Number", "Address / Postcode", "Installer", "Payment Setup"
-    ]);
-    sites.setFrozenRows(1);
+    sites.appendRow(sHeaders);
   } else {
-    var sHeaders = [
-      "SiteID", "SiteName", "Latitude", "Longitude", "RadiusMetres", "Status",
-      "Main Contractor", "Project Number", "Address / Postcode", "Installer", "Payment Setup"
-    ];
     for (var s = 0; s < sHeaders.length; s++) {
       if (sites.getRange(1, s + 1).getValue() === "") {
         sites.getRange(1, s + 1).setValue(sHeaders[s]);
       }
     }
-    sites.setFrozenRows(1);
   }
+  sites.setFrozenRows(1);
 
-  // --- AuditLog tab (includes both O: Check-In Method & P: Check-Out Method) ---
   var audit = ss.getSheetByName("AuditLog");
   var aHeaders = [
     "Timestamp", "Name", "Action", "Site ID", "Site Name", "Status", "Reason",
     "Dist", "Google Maps Link", "Check-Out Time", "Check-Out Dist", "Check-Out Map",
-    "User Comments", "Admin Comments", "Check-In Method", "Check-Out Method"
+    "User Comments", "Admin Comments", "Check-In Method"
   ];
   if (!audit) {
     audit = ss.insertSheet("AuditLog");
     audit.appendRow(aHeaders);
-    audit.setFrozenRows(1);
   } else {
     for (var a = 0; a < aHeaders.length; a++) {
       if (audit.getRange(1, a + 1).getValue() === "") {
         audit.getRange(1, a + 1).setValue(aHeaders[a]);
       }
     }
-    audit.setFrozenRows(1);
   }
+  audit.setFrozenRows(1);
 
-  // --- QAReports tab ---
   var qaRep = ss.getSheetByName("QAReports");
   if (!qaRep) {
     qaRep = ss.insertSheet("QAReports");
@@ -2033,7 +2008,6 @@ function setupDevEnvironment() {
     qaRep.setFrozenRows(1);
   }
 
-  // --- Feature & Workflow tabs (calls your existing sheet initializers) ---
   qaQuestionsSheet_(ss);
   installSheet_(ss);
   stagesSheet_(ss);
@@ -2042,7 +2016,6 @@ function setupDevEnvironment() {
   diarySheet_(ss);
   featuresFromSheet_(ss);
 
-  // --- Invoices (contractor hours invoices) ---
   var inv = ss.getSheetByName("Invoices");
   if (!inv) {
     inv = ss.insertSheet("Invoices");
@@ -2053,7 +2026,6 @@ function setupDevEnvironment() {
     inv.setFrozenRows(1);
   }
 
-  // --- Drive folders & 23:15 auto-logout trigger ---
   var qaFolderUrl = qaFolder_().getUrl();
   var diaryFolderUrl = diaryFolder_().getUrl();
   setupAutoLogoutTrigger();
@@ -2063,14 +2035,8 @@ function setupDevEnvironment() {
   Logger.log("Diary Photos folder: " + diaryFolderUrl);
 }
 
-/**
- * 2. Edit the email + password below, select this function in the toolbar,
- *    and click Run to create/update a user's login password in Users col P.
- *    (Remember to clear the password string afterwards before saving!)
- */
 function runSetUserPassword() {
-  var email = "admin@example.com";       // <-- change to user's email in Users col O
-  var newPassword = "ChangeMe123!";      // <-- min 6 chars (min 8 chars for Admin)
+  var email = "emma.harris@i-glazeltd.co.uk"; // <-- must match an email in Users col J
+  var newPassword = "ChangeMe123!";            // <-- min 6 chars (min 8 chars for Admin)
   setUserPassword(email, newPassword);
 }
-
