@@ -1,8 +1,8 @@
 // Tabs used (row 1 = headers):
-//  Users:    A Name | B LegacyPIN | C Status ("Active") | D Role | E-L invoice details | M Invoicing | N Invoice History | J Email | O PasswordHash (salt:hex)
-//  Sites:    A SiteID | B SiteName | C Latitude | D Longitude | E RadiusMetres (blank = default) | F Status ("Active" or "Inactive") | G Main Contractor | H Project Number | I Address / Postcode | J Installer | K Payment Setup (JSON: stages, rates per m2)
-//  AuditLog: A Timestamp | B Name | C Action | D Site ID | E Site Name | F Status | G Reason | H Dist | I Google Maps Link
-//            | J Check-Out Time | K Check-Out Dist | L Check-Out Map | M User Comments | N Admin Comments | O Check-In Method ("QR" / "Dropdown" / "Admin")
+//  Users:       A Name | B Status ("Active" / "Inactive") | C Role | D Business Name | E Address | F Company Reg N VAT No | G UTR (CIS) | H Email | I Phone | J Payment Details | K Invoicing | L Invoice History | M-N Reserved | O Password Hash (salt:hex)
+//  Sites:       A SiteID | B SiteName | C Latitude | D Longitude | E RadiusMetres (blank = default) | F Status ("Active" or "Inactive") | G Main Contractor | H Project Number | I Address / Postcode | J Installer | K Payment Setup (JSON: stages, rates per m2)
+//  AuditLog:    A Timestamp | B Name | C Action | D Site ID | E Site Name | F Status | G Reason | H Dist | I Google Maps Link
+//               | J Check-Out Time | K Check-Out Dist | L Check-Out Map | M User Comments | N Admin Comments | O Check-In Method ("QR" / "Dropdown" / "Admin")
 //  QAReports:   A Timestamp | B Inspector | C Site ID | D Site Name | E Overall | F Checks | G Photos | H Check Photos | I Additional Notes | J Report Type | K Main Contractor | L Project Number | M Installer | N Address | O Installation Ref | P Phase | Q Elevation / Level | R Drawings | S Ad Hoc | T Installation ID
 //  QAQuestions: A ID | B Question | C Description | D Status | E Report | F Answer Type | G Mandatory | H Photo Required On
 //  Installations: A ID | B Site ID | C Product | D Reference | E Phase | F Elevation / Level | G Drawings | H Status | I Length (mm) | J Height (mm) | K Price Override  (set up by the office)
@@ -21,8 +21,8 @@ var SCRIPT_VERSION = "1.26.0";    // CURRENT RELEASE. Keep in step with APP_VERS
 var SESSION_TTL_SEC = 43200;      // 12 hours
 
 var foundRow_ = 0;                // Users sheet row of the authenticated user
-var foundRole_ = "Contractor";    // set by authSession_ (Users column D)
-var foundEmail_ = "";             // set by authSession_ (Users column J)
+var foundRole_ = "Contractor";    // set by authSession_ (Users column C)
+var foundEmail_ = "";             // set by authSession_ (Users column H)
 
 function doPost(e) {
   try {
@@ -59,8 +59,8 @@ function handleRequest_(e) {
     var uRows = ss.getSheetByName("Users").getDataRange().getValues();
     var matchedName = "";
     for (var i = 1; i < uRows.length; i++) {
-      var rEmail = String(uRows[i][9] || "").trim().toLowerCase();
-      var rActive = String(uRows[i][2] || "").trim().toLowerCase() === "active";
+      var rEmail = String(uRows[i][7] || "").trim().toLowerCase();
+      var rActive = String(uRows[i][1] || "").trim().toLowerCase() === "active";
       if (rEmail === fEmail && rActive) {
         matchedName = String(uRows[i][0] || "").trim();
         break;
@@ -110,9 +110,9 @@ function handleRequest_(e) {
     var rRows = ss.getSheetByName("Users").getDataRange().getValues();
     var targetRole = "Contractor";
     for (var j = 1; j < rRows.length; j++) {
-      if (String(rRows[j][9] || "").trim().toLowerCase() === rEmail2 &&
-          String(rRows[j][2] || "").trim().toLowerCase() === "active") {
-        targetRole = normalizeRole_(rRows[j][3]);
+      if (String(rRows[j][7] || "").trim().toLowerCase() === rEmail2 &&
+          String(rRows[j][1] || "").trim().toLowerCase() === "active") {
+        targetRole = normalizeRole_(rRows[j][2]);
         break;
       }
     }
@@ -281,6 +281,11 @@ function hashWithSalt_(salt, password) {
   }).join("");
 }
 
+function buildStoredPassword_(plainPassword) {
+  var salt = Utilities.getUuid().replace(/-/g, "").slice(0, 16);
+  return salt + ":" + hashWithSalt_(salt, plainPassword);
+}
+
 function constantTimeEq_(a, b) {
   if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
   var diff = 0;
@@ -288,7 +293,7 @@ function constantTimeEq_(a, b) {
   return diff === 0;
 }
 
-// Sets or resets a user's password hash in Users col O (index 14) matching email in Users col J (index 9)
+// Sets or resets a user's password hash in Users col O (index 14) matching email in Users col H (index 7)
 function setUserPassword(email, plainPassword) {
   var target = String(email || "").trim().toLowerCase();
   if (!target || !plainPassword || String(plainPassword).length < 6) {
@@ -296,14 +301,13 @@ function setUserPassword(email, plainPassword) {
   }
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sh = ss.getSheetByName("Users");
-  if (sh.getRange(1, 10).getValue() === "") sh.getRange(1, 10).setValue("Email");
+  if (sh.getRange(1, 8).getValue() === "") sh.getRange(1, 8).setValue("Email");
   if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15).setValue("Password Hash");
   var rows = sh.getDataRange().getValues();
   for (var i = 1; i < rows.length; i++) {
-    if (String(rows[i][9] || "").trim().toLowerCase() === target) {
-      var salt = Utilities.getUuid().replace(/-/g, "").slice(0, 16);
-      var stored = salt + ":" + hashWithSalt_(salt, plainPassword);
-      sh.getRange(i + 1, 10).setNumberFormat("@").setValue(target);
+    if (String(rows[i][7] || "").trim().toLowerCase() === target) {
+      var stored = buildStoredPassword_(plainPassword);
+      sh.getRange(i + 1, 8).setNumberFormat("@").setValue(target);
       sh.getRange(i + 1, 15).setNumberFormat("@").setValue(stored);
       Logger.log("Updated password hash for " + target);
       return;
@@ -323,8 +327,8 @@ function normalizeRole_(rawRole) {
 function verifyCredentials_(ss, email, password) {
   var rows = ss.getSheetByName("Users").getDataRange().getValues();
   for (var i = 1; i < rows.length; i++) {
-    var rowEmail = String(rows[i][9] || "").trim().toLowerCase();
-    var active = String(rows[i][2] || "").trim().toLowerCase() === "active";
+    var rowEmail = String(rows[i][7] || "").trim().toLowerCase();
+    var active = String(rows[i][1] || "").trim().toLowerCase() === "active";
     if (!rowEmail || rowEmail !== email || !active) continue;
 
     var storedHash = String(rows[i][14] || "").trim();
@@ -338,7 +342,7 @@ function verifyCredentials_(ss, email, password) {
       row: i + 1,
       email: rowEmail,
       name: String(rows[i][0] || "").trim(),
-      role: normalizeRole_(rows[i][3])
+      role: normalizeRole_(rows[i][2])
     };
   }
   return null;
@@ -355,14 +359,14 @@ function validateSession_(ss, token) {
   var targetEmail = String(sess.email).trim().toLowerCase();
   var rows = ss.getSheetByName("Users").getDataRange().getValues();
   for (var i = 1; i < rows.length; i++) {
-    var rowEmail = String(rows[i][9] || "").trim().toLowerCase();
-    var active = String(rows[i][2] || "").trim().toLowerCase() === "active";
+    var rowEmail = String(rows[i][7] || "").trim().toLowerCase();
+    var active = String(rows[i][1] || "").trim().toLowerCase() === "active";
     if (rowEmail === targetEmail && active) {
       return {
         row: i + 1,
         email: rowEmail,
         name: String(rows[i][0] || sess.name || "").trim(),
-        role: normalizeRole_(rows[i][3]),
+        role: normalizeRole_(rows[i][2]),
         exp: Number(sess.exp)
       };
     }
@@ -836,11 +840,11 @@ function adminDispatch_(ss, d, admin) {
         return { row: i + 2, v: a };
       }).filter(function (x) { return x.v[0] !== ""; });
     };
-    return { status: "SUCCESS", Users: read("Users", 14), Sites: read("Sites", 11), features: features_(ss) };
+    return { status: "SUCCESS", Users: read("Users", 15), Sites: read("Sites", 11), features: features_(ss) };
   }
 
   if (d.op === "save" || d.op === "delete") {
-    var tab = d.tab, ncols = tab === "Users" ? 14 : tab === "Sites" ? 11 : 0;
+    var tab = d.tab, ncols = tab === "Users" ? 15 : tab === "Sites" ? 11 : 0;
     if (!ncols) return fail_("Unknown tab");
     var sh = ss.getSheetByName(tab);
 
@@ -848,8 +852,8 @@ function adminDispatch_(ss, d, admin) {
       if (String(sh.getRange(d.row, 1).getValue()).trim() !== d.key) return fail_("Row has changed, refresh and try again");
       if (tab === "Users") {
         var all = sh.getDataRange().getValues().slice(1);
-        var admins = all.filter(function (r) { return String(r[3]).trim().toLowerCase() === "admin"; }).length;
-        if (String(sh.getRange(d.row, 4).getValue()).trim().toLowerCase() === "admin" && admins <= 1) return fail_("You can't delete the last admin");
+        var admins = all.filter(function (r) { return String(r[2]).trim().toLowerCase() === "admin"; }).length;
+        if (String(sh.getRange(d.row, 3).getValue()).trim().toLowerCase() === "admin" && admins <= 1) return fail_("You can't delete the last admin");
       }
       sh.deleteRow(d.row);
       return { status: "SUCCESS" };
@@ -859,23 +863,34 @@ function adminDispatch_(ss, d, admin) {
     while (v.length < ncols) v.push("");
     if (tab === "Sites" && !v[0]) v[0] = v[1];
     if (tab === "Users") {
-      v[12] = v[12] === "Off" ? "Off" : "On";
-      v[13] = v[13] === "Off" ? "Off" : "On";
-      v[9] = v[9].toLowerCase();
+      v[10] = v[10] === "Off" ? "Off" : "On";
+      v[11] = v[11] === "Off" ? "Off" : "On";
+      v[7] = v[7].toLowerCase();
     }
     var err = validate_(sh, tab, v, d.row || 0);
     if (err) return fail_(err);
+    if (tab === "Users") {
+      var existingHash = d.row ? String(sh.getRange(d.row, 15).getValue() || "").trim() : "";
+      var rawPass = v[14];
+      if (rawPass && rawPass.indexOf(":") < 0) {
+        v[14] = buildStoredPassword_(rawPass);
+      } else if (rawPass) {
+        v[14] = rawPass;
+      } else {
+        v[14] = existingHash;
+      }
+    }
     if (tab === "Sites") { v[2] = Number(v[2]); v[3] = Number(v[3]); v[4] = v[4] === "" ? MAX_RADIUS_METRES : Number(v[4]); }
     v = v.map(function (x) { return typeof x === "string" ? safe_(x) : x; });
 
     var row = d.row || sh.getLastRow() + 1;
     if (tab === "Users") {
-      sh.getRange(row, 2).setNumberFormat("@");
-      sh.getRange(row, 5, 1, 8).setNumberFormat("@");
-      if (sh.getRange(1, 5).getValue() === "") {
-        sh.getRange(1, 5, 1, 8).setValues([["Business Name", "Address", "Company Reg No", "VAT No", "UTR (CIS)", "Email", "Phone", "Payment Details"]]);
+      sh.getRange(row, 4, 1, 9).setNumberFormat("@");
+      sh.getRange(row, 11, 1, 2).setNumberFormat("@");
+      sh.getRange(row, 15).setNumberFormat("@");
+      if (sh.getRange(1, 4).getValue() === "") {
+        sh.getRange(1, 4, 1, 9).setValues([["Business Name", "Address", "Company Reg N VAT No", "UTR (CIS)", "Email", "Phone", "Payment Details", "Invoicing", "Invoice History"]]);
       }
-      if (sh.getRange(1, 13).getValue() === "") sh.getRange(1, 13, 1, 2).setValues([["Invoicing", "Invoice History"]]);
       if (sh.getRange(1, 15).getValue() === "") sh.getRange(1, 15).setValue("Password Hash");
     }
     if (tab === "Sites" && sh.getRange(1, 7).getValue() === "") sh.getRange(1, 7, 1, 5).setValues([["Main Contractor", "Project Number", "Address / Postcode", "Installer", "Payment Setup"]]);
@@ -1078,13 +1093,18 @@ function validate_(sh, tab, v, row) {
   if (tab === "Sites" ? !v[1] : !v[0]) return tab === "Sites" ? "Site name is required" : "Name is required";
   var valid = ["Active", "Inactive"];
   if (tab === "Users") {
-    if (valid.indexOf(v[2]) < 0) return "Status must be Active or Inactive";
-    if (!v[3]) return "Choose at least one role";
-    if (["Contractor", "QA", "Contractor/QA", "Admin"].indexOf(v[3]) < 0) return "Role must be Contractor, QA, Contractor/QA or Admin";
-    for (var k = 4; k < 12; k++) {
-      if (String(v[k] || "").length > (k === 5 || k === 11 ? 300 : 80)) return "One of the details is too long";
+    if (valid.indexOf(v[1]) < 0) return "Status must be Active or Inactive";
+    if (!v[2]) return "Choose at least one role";
+    if (["Contractor", "QA", "Contractor/QA", "Admin"].indexOf(v[2]) < 0) return "Role must be Contractor, QA, Contractor/QA or Admin";
+    for (var k = 3; k < 12; k++) {
+      if (String(v[k] || "").length > (k === 4 || k === 9 ? 300 : 80)) return "One of the details is too long";
     }
-    if (v[9] && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v[9])) return "That email address doesn't look right";
+    if (v[7] && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v[7])) return "That email address doesn't look right";
+    if (!row && !v[14]) return "Password is required";
+    if (v[14] && v[14].indexOf(":") < 0) {
+      var minLen = normalizeRole_(v[2]) === "Admin" ? 8 : 6;
+      if (v[14].length < minLen) return "Password must be at least " + minLen + " characters";
+    }
   } else {
     var lat = Number(v[2]), lng = Number(v[3]);
     if (v[2] === "" || v[3] === "" || !isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return "Latitude and longitude must be valid numbers";
@@ -1277,7 +1297,7 @@ function userDetails_(ss, name) {
   for (var i = 0; i < rows.length; i++) {
     if (String(rows[i][0]).trim() === name) {
       var r = rows[i].map(String);
-      return { business: r[4] || "", address: r[5] || "", regNo: r[6] || "", vat: r[7] || "", utr: r[8] || "", email: r[9] || "", phone: r[10] || "", payment: r[11] || "" };
+      return { business: r[3] || "", address: r[4] || "", regNo: r[5] || "", vat: r[5] || "", utr: r[6] || "", email: r[7] || "", phone: r[8] || "", payment: r[9] || "" };
     }
   }
   return {};
@@ -1288,8 +1308,8 @@ function userSettings_(ss, name) {
   for (var i = 0; i < rows.length; i++) {
     if (String(rows[i][0]).trim() === name) {
       return {
-        invoicing: String(rows[i][12] || "").trim().toLowerCase() !== "off",
-        history: String(rows[i][13] || "").trim().toLowerCase() !== "off"
+        invoicing: String(rows[i][10] || "").trim().toLowerCase() !== "off",
+        history: String(rows[i][11] || "").trim().toLowerCase() !== "off"
       };
     }
   }
@@ -1405,25 +1425,25 @@ function handleMyInvoices_(ss, name) {
 
 // ===================== CONTRACTOR'S OWN DETAILS =====================
 function detailsAt_(ss, row) {
-  var r = ss.getSheetByName("Users").getRange(row, 1, 1, 14).getValues()[0].map(String);
-  return { business: r[4] || "", address: r[5] || "", regNo: r[6] || "", vat: r[7] || "", utr: r[8] || "", email: r[9] || "", phone: r[10] || "", payment: r[11] || "" };
+  var r = ss.getSheetByName("Users").getRange(row, 1, 1, 15).getValues()[0].map(String);
+  return { business: r[3] || "", address: r[4] || "", regNo: r[5] || "", vat: r[5] || "", utr: r[6] || "", email: r[7] || "", phone: r[8] || "", payment: r[9] || "" };
 }
 
 function handleSaveDetails_(ss, data) {
   if (!foundRow_) return json_({ status: "FAILED", reason: "Could not find your record" });
   var d = data.details || {};
-  var vals = [d.business, d.address, d.regNo, d.vat, d.utr, d.email, d.phone, d.payment].map(function (x) { return String(x || "").trim(); });
-  for (var k = 0; k < 8; k++) {
-    if (vals[k].length > (k === 1 || k === 7 ? 300 : 80)) return json_({ status: "FAILED", reason: "One of the details is too long" });
+  var vals = [d.business, d.address, d.regNo || d.vat, d.utr, d.email, d.phone, d.payment].map(function (x) { return String(x || "").trim(); });
+  for (var k = 0; k < 7; k++) {
+    if (vals[k].length > (k === 1 || k === 6 ? 300 : 80)) return json_({ status: "FAILED", reason: "One of the details is too long" });
   }
-  if (vals[5] && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(vals[5])) return json_({ status: "FAILED", reason: "That email address doesn't look right" });
+  if (vals[4] && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(vals[4])) return json_({ status: "FAILED", reason: "That email address doesn't look right" });
 
   var sh = ss.getSheetByName("Users");
-  var rng = sh.getRange(foundRow_, 5, 1, 8);
+  var rng = sh.getRange(foundRow_, 4, 1, 7);
   rng.setNumberFormat("@");
   rng.setValues([vals.map(safe_)]);
-  if (sh.getRange(1, 5).getValue() === "") {
-    sh.getRange(1, 5, 1, 8).setValues([["Business Name", "Address", "Company Reg No", "VAT No", "UTR (CIS)", "Email", "Phone", "Payment Details"]]);
+  if (sh.getRange(1, 4).getValue() === "") {
+    sh.getRange(1, 4, 1, 7).setValues([["Business Name", "Address", "Company Reg N VAT No", "UTR (CIS)", "Email", "Phone", "Payment Details"]]);
   }
   return json_({ status: "SUCCESS", details: detailsAt_(ss, foundRow_) });
 }
