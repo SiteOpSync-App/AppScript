@@ -2,7 +2,7 @@
 //  Users:    A Name | B PIN | C Status ("Active") | D Role | E-L invoice details | M Invoicing | N Invoice History
 //  Sites:    A SiteID | B SiteName | C Latitude | D Longitude | E RadiusMetres (blank = default) | F Status ("Active" or "Inactive") | G Main Contractor | H Project Number | I Address / Postcode | J Installer | K Payment Setup (JSON: stages, rates per m2)
 //  AuditLog: A Timestamp | B Name | C Action | D Site ID | E Site Name | F Status | G Reason | H Dist | I Google Maps Link
-//            | J Check-Out Time | K Check-Out Dist | L Check-Out Map | M User Comments | N Admin Comments
+//            | J Check-Out Time | K Check-Out Dist | L Check-Out Map | M User Comments | N Admin Comments | O Check-In Method | P Check-Out Method
 //  QAReports:   A Timestamp | B Inspector | C Site ID | D Site Name | E Overall | F Checks | G Photos | H Check Photos | I Additional Notes | J Report Type | K Main Contractor | L Project Number | M Installer | N Address | O Installation Ref | P Phase | Q Elevation / Level | R Drawings | S Ad Hoc | T Installation ID
 //  QAQuestions: A ID | B Question | C Description | D Status | E Report | F Answer Type | G Mandatory | H Photo Required On
 //  Installations: A ID | B Site ID | C Product | D Reference | E Phase | F Elevation / Level | G Drawings | H Status | I Length (mm) | J Height (mm) | K Price Override  (set up by the office)
@@ -13,7 +13,7 @@
 //  ApplicationLines: A Line ID | B App ID | C Install ID | D Stage ID | E Installation | F Product | G Stage | H Percent | I Amount | J Carried | K Agreed (blank/Yes/No) | L Invoice ID
 //
 // One row per successful check-in. The next successful check-out (same person, same site, same date)
-// is written onto that same row (columns J-L). Failed attempts always get their own row.
+// is written onto that same row (columns J-L, and P if method is provided). Failed attempts always get their own row.
 // Anyone still checked in after 23:00 is closed automatically (see autoCloseOpenSessions).
 
 var MAX_RADIUS_METRES = 125;      // DEFAULT radius, used when a site has no RadiusMetres set (Sites column E)
@@ -22,7 +22,7 @@ var ADMIN_CONTACT = "Emma";          // named in the "site inactive" message sho
 var DIARY_FOLDER = "Site Diary Photos";   // Drive folder for daily diary photos
 var DIARY_REQUIRE_PHOTOS = true;         // a submitted diary entry needs at least one before and one after photo (set false to relax)
 var PHOTO_FOLDER = "Site QA Photos";  // Drive folder for QA photos (give each client copy its own name if they share one Google account)
-var SCRIPT_VERSION = "1.24.0";    // CURRENT RELEASE. Keep in step with APP_VERSION in app.js and admin.js (see README.md)
+var SCRIPT_VERSION = "1.25.0";    // CURRENT RELEASE. Keep in step with APP_VERSION in app.js and admin.js (see README.md)
 var foundRow_ = 0;                // Users sheet row of the person who just logged in
 var foundRole_ = "Contractor";    // set by findUser_ (Users column D)
 
@@ -143,6 +143,19 @@ function handleRequest_(e) {
   }
 }
 
+function scanMethod_(data) {
+  var m = String((data && data.method) || "").trim().toLowerCase();
+  if (m === "qr") return "QR";
+  if (m === "dropdown") return "Dropdown";
+  return "";
+}
+
+function ensureAuditMethodHeaders_(sheet) {
+  if (sheet.getRange(1, 15).getValue() === "" && sheet.getRange(1, 16).getValue() === "") {
+    sheet.getRange(1, 15, 1, 2).setValues([["Check-In Method", "Check-Out Method"]]);
+  }
+}
+
 function processScan_(ss, data, contractorName, action, when, qid) {
   var tz = Session.getScriptTimeZone();
   var now = when || new Date();   // queued scans use the time they were actually scanned
@@ -153,6 +166,7 @@ function processScan_(ss, data, contractorName, action, when, qid) {
   var mapsFormula = "N/A";
   var scannedSiteId = String(data.siteId || "").trim();
   var siteName = "N/A";
+  var method = scanMethod_(data);
 
   // 2. Verify Site ID, site active, and distance from site
   var siteData = ss.getSheetByName("Sites").getDataRange().getValues();
@@ -212,8 +226,12 @@ function processScan_(ss, data, contractorName, action, when, qid) {
         if (inTime instanceof Date && now <= inTime) {
           return json_({ status: "FAILED", reason: "The check-out time is before the check-in time" });
         }
-        // Same line as the check-in: J Check-Out Time, K Check-Out Dist, L Check-Out Map
+        // Same line as the check-in: J Check-Out Time, K Check-Out Dist, L Check-Out Map, P Check-Out Method
         sheet.getRange(openRow, 10, 1, 3).setValues([[now, distanceText, mapsFormula]]);
+        if (method) {
+          ensureAuditMethodHeaders_(sheet);
+          sheet.getRange(openRow, 16).setValue(method);
+        }
         if (when) {
           var cm = sheet.getRange(openRow, 13);
           cm.setValue((String(cm.getValue()) + " Checked out offline, sent later.").trim());
@@ -239,14 +257,14 @@ function processScan_(ss, data, contractorName, action, when, qid) {
   }
   // Successful hours AND failed scans (out of range, GPS off, unknown or inactive site) go in the AuditLog.
   // Wrong PIN entries are not stored.
-  appendLog_(ss, contractorName, action, scannedSiteId, siteName, status, failureReason, distanceText, mapsFormula, when);
+  appendLog_(ss, contractorName, action, scannedSiteId, siteName, status, failureReason, distanceText, mapsFormula, when, method);
   mark();
 
   return json_({ status: status, reason: failureReason, name: contractorName, logged: true });
 }
 
-// Check-out with no check-in. Location has already been verified by the QR scan.
-// Row is flagged MANUAL so it stands out from QR-based check-ins. The person's comment
+// Check-out with no check-in. Location has already been verified by the QR or dropdown scan.
+// Row is flagged MANUAL so it stands out from normal check-ins. The person's comment
 // (which should include their check-in time and the reason) goes in the Comment column.
 function logManualCheckout_(sheet, data, name, siteId, siteName, distanceText, mapsFormula, tz) {
   var comment = String(data.comment || "").trim().slice(0, 300);
@@ -257,11 +275,13 @@ function logManualCheckout_(sheet, data, name, siteId, siteName, distanceText, m
   var now = new Date();
   var checkInValue = "Not recorded";
   var reason = "No check-in recorded (forgot to scan)";
+  var outMethod = scanMethod_(data);
 
-  // A "Not recorded" | ... | F MANUAL | G reason | H,I n/a | J-L check-out | M comment
+  ensureAuditMethodHeaders_(sheet);
+  // A "Not recorded" | ... | F MANUAL | G reason | H,I n/a | J-L check-out | M comment | N admin | O in-method | P out-method
   sheet.appendRow([
     checkInValue, name, "Check-In (manual)", safe_(siteId), safe_(siteName),
-    "MANUAL", reason, "N/A", "N/A", now, distanceText, mapsFormula, safe_(comment)
+    "MANUAL", reason, "N/A", "N/A", now, distanceText, mapsFormula, safe_(comment), "", "", outMethod
   ]);
   return json_({ status: "SUCCESS", reason: "", name: name });
 }
@@ -361,10 +381,16 @@ function findUser_(ss, pin) {
   return null;
 }
 
-function appendLog_(ss, name, action, siteId, siteName, status, reason, distance, mapsFormula, when) {
+function appendLog_(ss, name, action, siteId, siteName, status, reason, distance, mapsFormula, when, method) {
   // The PIN is deliberately not logged
-  ss.getSheetByName("AuditLog").appendRow([
-    when || new Date(), name, action, safe_(siteId), safe_(siteName), status, reason, distance, mapsFormula
+  var sheet = ss.getSheetByName("AuditLog");
+  var m = method || "";
+  var inMethod = action === "Check-In" ? m : "";
+  var outMethod = action === "Check-Out" ? m : "";
+  if (inMethod || outMethod) ensureAuditMethodHeaders_(sheet);
+  sheet.appendRow([
+    when || new Date(), name, action, safe_(siteId), safe_(siteName), status, reason, distance, mapsFormula,
+    "", "", "", "", "", inMethod, outMethod
   ]);
 }
 
@@ -480,11 +506,11 @@ function adminDispatch_(ss, d, admin) {
     var sheet = ss.getSheetByName("AuditLog"), last = sheet.getLastRow();
     if (last < 2) return { status: "SUCCESS", rows: [] };
     var start = Math.max(2, last - 2999);
-    var vals = sheet.getRange(start, 1, last - start + 1, 14).getValues();
-    var forms = sheet.getRange(start, 1, last - start + 1, 14).getFormulas();   // map links are HYPERLINK formulas
+    var vals = sheet.getRange(start, 1, last - start + 1, 16).getValues();
+    var forms = sheet.getRange(start, 1, last - start + 1, 16).getFormulas();   // map links are HYPERLINK formulas
     var rows = [];
     vals.forEach(function (r, i) {
-      var f = r.map(function (c) { return c instanceof Date ? Utilities.formatDate(c, tz, fmt) : String(c); });
+      var f = r.map(function (c) { return c instanceof Date ? Utilities.formatDate(c, tz, fmt) : String(c === undefined ? "" : c); });
       f[8] = mapUrl_(forms[i][8], f[8]);     // check-in map link
       f[11] = mapUrl_(forms[i][11], f[11]);  // check-out map link
       var day = (f[0].match(/^\d{4}-\d\d-\d\d/) || f[9].match(/^\d{4}-\d\d-\d\d/) || [""])[0];
@@ -498,7 +524,7 @@ function adminDispatch_(ss, d, admin) {
     var asheet = ss.getSheetByName("AuditLog"), alast = asheet.getLastRow();
     if (alast < 2) return { status: "SUCCESS", rows: [] };
     var astart = Math.max(2, alast - 2999);
-    var avals = asheet.getRange(astart, 1, alast - astart + 1, 14).getValues();
+    var avals = asheet.getRange(astart, 1, alast - astart + 1, 16).getValues();
     var todayStr = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
     var aout = [];
     avals.forEach(function (r, i) {
@@ -510,7 +536,7 @@ function adminDispatch_(ss, d, admin) {
         issue = "Auto logged out at " + AUTO_LOGOUT_TIME;
       }
       if (!issue) return;
-      var f = r.map(function (c) { return c instanceof Date ? Utilities.formatDate(c, tz, fmt) : String(c); });
+      var f = r.map(function (c) { return c instanceof Date ? Utilities.formatDate(c, tz, fmt) : String(c === undefined ? "" : c); });
       aout.push({ row: astart + i, v: f, issue: issue });
     });
     return { status: "SUCCESS", rows: aout };
@@ -530,9 +556,11 @@ function adminDispatch_(ss, d, admin) {
     if (sOut <= sIn) return fail_("Check-out must be after check-in");
     var sNote = "[Added by " + admin + " " + Utilities.formatDate(new Date(), tz, fmt) + "]";
     var sExtra = String(d.adminComment || "").trim().slice(0, 300);
-    ss.getSheetByName("AuditLog").appendRow([
+    var logSh = ss.getSheetByName("AuditLog");
+    ensureAuditMethodHeaders_(logSh);
+    logSh.appendRow([
       sIn, who, "Check-In", safe_(site.id), safe_(site.name), "ADMIN UPDATED", "Shift added by admin", "N/A", "N/A",
-      sOut, "N/A", "N/A", "", safe_(sNote + (sExtra ? " - " + sExtra : ""))
+      sOut, "N/A", "N/A", "", safe_(sNote + (sExtra ? " - " + sExtra : "")), "Admin", "Admin"
     ]);
     return { status: "SUCCESS" };
   }
@@ -547,8 +575,16 @@ function adminDispatch_(ss, d, admin) {
     var inT = d.checkIn ? Utilities.parseDate(d.checkIn, tz, fmt) : null;
     var outT = d.checkOut ? Utilities.parseDate(d.checkOut, tz, fmt) : null;
     if (inT && outT && outT <= inT) return fail_("Check-out must be after check-in");
-    if (inT) log.getRange(d.row, 1).setValue(inT);
-    if (outT) log.getRange(d.row, 10).setValue(outT);
+    if (inT) {
+      log.getRange(d.row, 1).setValue(inT);
+      ensureAuditMethodHeaders_(log);
+      log.getRange(d.row, 15).setValue("Admin");
+    }
+    if (outT) {
+      log.getRange(d.row, 10).setValue(outT);
+      ensureAuditMethodHeaders_(log);
+      log.getRange(d.row, 16).setValue("Admin");
+    }
     // Once a finished row has been edited by an admin its status becomes ADMIN UPDATED.
     // (Rows still open keep their status so QR check-out and the 23:00 auto log-out keep working.)
     var curStatus = String(log.getRange(d.row, 6).getValue());
