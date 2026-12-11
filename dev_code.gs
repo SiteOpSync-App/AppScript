@@ -2035,8 +2035,24 @@ function setupDevEnvironment() {
   Logger.log("Diary Photos folder: " + diaryFolderUrl);
 }
 
-function runSetUserPassword() {
-  var email = "emma.harris@i-glazeltd.co.uk"; // <-- must match an email in Users col J
-  var newPassword = "ChangeMe123!";            // <-- min 6 chars (min 8 chars for Admin)
-  setUserPassword(email, newPassword);
+function runSetAllInitialPasswords() {
+  var defaultPassword = "ChangeMe123!"; // <-- min 8 chars so it works for Admins & Contractors
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName("Users");
+  var rows = sh.getDataRange().getValues();
+  var seen = {};
+  var count = 0;
+
+  for (var i = 1; i < rows.length; i++) {
+    var email = String(rows[i][9] || "").trim().toLowerCase();
+    var active = String(rows[i][2] || "").trim().toLowerCase() === "active";
+    var existingHash = String(rows[i][14] || "").trim();
+
+    if (!email || !active || existingHash || seen[email]) continue;
+    seen[email] = true;
+
+    setUserPassword(email, defaultPassword);
+    count++;
+  }
+  Logger.log("Finished! Set initial passwords for " + count + " active user(s).");
 }
