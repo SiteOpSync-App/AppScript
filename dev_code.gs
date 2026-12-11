@@ -50,6 +50,82 @@ function handleRequest_(e) {
     return json_({ status: "SUCCESS" });
   }
 
+  // Step 1 of Forgot / Set Password: sends a 15-minute 6-digit code to active user's email
+  if (type === "forgotPassword") {
+    var fEmail = String(data.email || "").trim().toLowerCase();
+    if (!fEmail || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(fEmail)) {
+      return json_({ status: "FAILED", reason: "Please enter a valid email address" });
+    }
+    var uRows = ss.getSheetByName("Users").getDataRange().getValues();
+    var matchedName = "";
+    for (var i = 1; i < uRows.length; i++) {
+      var rEmail = String(uRows[i][9] || "").trim().toLowerCase();
+      var rActive = String(uRows[i][2] || "").trim().toLowerCase() === "active";
+      if (rEmail === fEmail && rActive) {
+        matchedName = String(uRows[i][0] || "").trim();
+        break;
+      }
+    }
+    if (matchedName) {
+      var code = String(Math.floor(100000 + Math.random() * 900000));
+      CacheService.getScriptCache().put("pwreset:" + fEmail, JSON.stringify({
+        code: code,
+        attempts: 0
+      }), 900);
+      MailApp.sendEmail({
+        to: fEmail,
+        subject: "SiteOpSync - Your Password Reset Code",
+        body: "Hi " + matchedName + ",\n\nYour password reset code is: " + code +
+              "\n\nThis code expires in 15 minutes. If you didn't request this, you can ignore this email."
+      });
+    }
+    return json_({ status: "SUCCESS", message: "If that email is active on our system, a 6-digit reset code has been sent." });
+  }
+
+  // Step 2 of Forgot / Set Password: verifies 6-digit code and saves new password hash
+  if (type === "resetPassword") {
+    var rEmail2 = String(data.email || "").trim().toLowerCase();
+    var codeIn = String(data.code || "").trim();
+    var newPass = String(data.newPassword || "");
+    if (!rEmail2 || !codeIn || !newPass) {
+      return json_({ status: "FAILED", reason: "Please enter your email, the 6-digit code, and a new password" });
+    }
+    var pCache = CacheService.getScriptCache();
+    var rawReset = pCache.get("pwreset:" + rEmail2);
+    if (!rawReset) {
+      return json_({ status: "FAILED", reason: "Reset code expired or not requested. Please request a new code." });
+    }
+    var rec;
+    try { rec = JSON.parse(rawReset); } catch (err) { rec = null; }
+    if (!rec || rec.attempts >= 5) {
+      pCache.remove("pwreset:" + rEmail2);
+      return json_({ status: "FAILED", reason: "Too many incorrect attempts. Please request a new code." });
+    }
+    if (!constantTimeEq_(codeIn, String(rec.code))) {
+      rec.attempts = (rec.attempts || 0) + 1;
+      pCache.put("pwreset:" + rEmail2, JSON.stringify(rec), 900);
+      return json_({ status: "FAILED", reason: "Incorrect verification code" });
+    }
+
+    var rRows = ss.getSheetByName("Users").getDataRange().getValues();
+    var targetRole = "Contractor";
+    for (var j = 1; j < rRows.length; j++) {
+      if (String(rRows[j][9] || "").trim().toLowerCase() === rEmail2 &&
+          String(rRows[j][2] || "").trim().toLowerCase() === "active") {
+        targetRole = normalizeRole_(rRows[j][3]);
+        break;
+      }
+    }
+    var minLen = targetRole === "Admin" ? 8 : 6;
+    if (newPass.length < minLen) {
+      return json_({ status: "FAILED", reason: "Password must be at least " + minLen + " characters" });
+    }
+
+    setUserPassword(rEmail2, newPass);
+    pCache.remove("pwreset:" + rEmail2);
+    return json_({ status: "SUCCESS" });
+  }
+
   // Email + Password sign-in -> issues a 12-hour server session token
   if (type === "login") {
     var email = String(data.email || "").trim().toLowerCase();
